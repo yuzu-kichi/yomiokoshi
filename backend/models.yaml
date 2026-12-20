@@ -1,0 +1,64 @@
+# よみおこしで使う LLM の一覧。使えるもの（enabled で、hidden でないもの）のうち、いちばん上が既定のモデル。
+#
+#   id                API に渡すモデル名
+#   provider          どの会社の API で呼ぶか：anthropic / openai / gemini
+#   label             画面に出す名前
+#   enabled           false にすると使わない（書いたまま止めておける。省略すると true）
+#   hidden            true なら画面の選択肢に出さない（料金の計算にだけ使う）
+#   batch             false ならゆっくり変換（Batch、半額）を使わない（省略すると true）
+#   usd_per_1m_tokens 100 万トークンあたりの米ドル（各社の公式の料金表と同じ単位）
+#     input        入力
+#     output       出力
+#     cache_read   キャッシュから読んだ入力（省略すると input と同じ）
+#     cache_write  キャッシュに書いた入力（省略すると input と同じ）
+#
+# 料金は、書き写すときに公式の料金表で確かめる。円は USD_JPY（既定 150）で換算して出す。
+
+models:
+  - id: claude-sonnet-5-5
+    provider: anthropic
+    label: Claude Sonnet 5.5
+    enabled: true
+    usd_per_1m_tokens:
+      input: 2.00
+      output: 10.00
+      cache_read: 0.10
+      cache_write: 2.50
+
+  # OpenAI。料金は https://developers.openai.com/api/docs/pricing の Standard、入力 272K トークン以下（2026-12-18 に確認）。
+  # キャッシュへの書き込みは既定の 30 分の分（入力の 1.25 倍）
+  - id: gpt-6.2-sol
+    provider: openai
+    label: GPT-6.2 Sol
+    enabled: true
+    usd_per_1m_tokens:
+      input: 2.00
+      output: 10.00
+      cache_read: 0.10
+      cache_write: 2.50
+
+  # Google の Gemini。料金は https://aistudio.google.com/docs/pricing の Paid tier・Standard（2026-12-19 に確認）。
+  # 出力には考えた分（thinking）を含む。2027-01-01 から入力 1.50・出力 7.50・キャッシュ読込 0.15 に上がるので、そのとき書き直す。
+  # 有料枠（支払いの設定をしたプロジェクト）では、送った内容は Google の改良に使われない。
+  # Gemini のゆっくり変換（Batch）はまだ作っていないので batch: false。
+  - id: gemini-3.8-flash
+    provider: gemini
+    label: Gemini 3.8 Flash
+    enabled: true
+    batch: false
+    usd_per_1m_tokens:
+      input: 0.75
+      output: 3.75
+      cache_read: 0.075
+
+  # Sonnet 5.5 が応答を断ったとき、API が自動で切り替えて応答することがある（server-side fallback）。
+  # そのときの料金の計算用
+  - id: claude-sonnet-5
+    provider: anthropic
+    label: Claude Sonnet 5
+    hidden: true
+    usd_per_1m_tokens:
+      input: 2.00
+      output: 10.00
+      cache_read: 0.20
+      cache_write: 2.50

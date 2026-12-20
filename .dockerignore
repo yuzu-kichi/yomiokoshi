@@ -1,0 +1,13 @@
+# 入れてよいものだけを書く（.env や data/ が混ざらないように）
+*
+!backend
+!frontend
+!docs
+**/.env*
+**/.venv
+**/node_modules
+**/dist
+**/__pycache__
+**/*.pyc
+**/.DS_Store
+frontend/design-brief

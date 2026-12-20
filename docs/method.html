@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>読み上げテキストの生成手法 ― よみおこし</title>
+<link rel="icon" href="/favicon.ico" sizes="32x32" />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<link rel="manifest" href="/site.webmanifest" />
+<meta name="theme-color" content="#1E4FC2" />
+<script>
+  // アプリの画面で選んだ配色（明るい・暗い）に合わせる
+  (function () {
+    var pref = localStorage.getItem("theme");
+    var dark = pref === "dark";
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  })();
+</script>
+<style>
+  :root {
+    --fg: #1a1a1a; --bg: #f7f7f5; --card: #fff; --muted: #555; --accent: #0b57d0;
+    --border: #d0d0cc; --code-bg: #f0f0ec; --focus: #e8a400;
+    font-family: system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    font-size: 17px; line-height: 1.85; color: var(--fg); background: var(--bg);
+  }
+  :root[data-theme="dark"] { color-scheme: dark; --fg: #f0f0f0; --bg: #121212; --card: #1e1e1e; --muted: #b0b0b0;
+    --accent: #8ab4f8; --border: #3a3a3a; --code-bg: #262626; }
+  body { margin: 0; }
+  .wrap { max-width: 52rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+  a { color: var(--accent); }
+  h1 { font-size: 2rem; margin: 0 0 .25rem; line-height: 1.4; }
+  h2 { font-size: 1.4rem; margin: 3rem 0 .75rem; padding-bottom: .25rem; border-bottom: 2px solid var(--border); }
+  h3 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+  .lead { color: var(--muted); margin: 0; }
+  nav ol { padding-left: 1.5rem; }
+  code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .88em; background: var(--code-bg); border-radius: 4px; }
+  code { padding: .1em .35em; }
+  pre { padding: 1rem; overflow-x: auto; line-height: 1.6; white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .95rem; }
+  th, td { border: 1px solid var(--border); padding: .5rem .75rem; text-align: left; vertical-align: top; }
+  th { background: var(--code-bg); }
+  .flow { list-style: none; padding: 0; display: flex; flex-direction: column; gap: .5rem; counter-reset: step; }
+  .flow li { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: .75rem 1rem .75rem 3.25rem; position: relative; counter-increment: step; }
+  .flow li::before { content: counter(step); position: absolute; left: 1rem; top: .8rem; width: 1.6rem; height: 1.6rem; border-radius: 50%; background: var(--accent); color: var(--card); font-weight: 700; text-align: center; line-height: 1.6rem; font-size: .9rem; }
+  .flow li + li { margin-top: .25rem; }
+  .flow strong { display: block; }
+  .box { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
+  .meta { color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>読み上げテキストの生成手法</h1>
+  <p class="lead">よみおこしが、文書ファイルからスクリーンリーダー向けの読み上げテキストを生成する手法の記録。</p>
+  <p class="meta">最終更新：2026年12月20日。実装は <code>backend/pipeline.py</code>、<code>backend/chat.py</code>、<code>backend/llm/</code>（LLM を呼ぶ部分）。</p>
+</header>
+
+<nav aria-labelledby="toc-heading">
+  <h2 id="toc-heading">目次</h2>
+  <ol>
+    <li><a href="#goal">目的と方針</a></li>
+    <li><a href="#overview">全体の流れ</a></li>
+    <li><a href="#visual">PDF・画像・PowerPoint・Word の処理</a></li>
+    <li><a href="#pptx">PowerPoint 固有の処理</a></li>
+    <li><a href="#structured">Excel・HTML の処理</a></li>
+    <li><a href="#output">出力テキストの書き方</a></li>
+    <li><a href="#chat">チャットによる修正</a></li>
+    <li><a href="#cost">料金の計算</a></li>
+    <li><a href="#system">システム構成</a></li>
+    <li><a href="#limits">分かっている限界</a></li>
+    <li><a href="#tests">検証の記録</a></li>
+  </ol>
+</nav>
+
+<main>
+<section aria-labelledby="goal">
+  <h2 id="goal">1. 目的と方針</h2>
+  <p>視覚障害のある人が、印刷物・スライド・PDF などの内容を、スクリーンリーダーで上から順に聞いて理解できるテキストの作成が目的。</p>
+  <ul>
+    <li><strong>重点は PowerPoint と PDF。</strong>2段組や、図・表・囲みが入り組んだレイアウトを正しい順番で読めることが最優先。</li>
+    <li><strong>何枚目・何ページ目かの明示。</strong>授業や会議で「5枚目のスライド」「38ページ」と言われたときに、その場所へ移動できるようにするため。</li>
+    <li><strong>出力はプレーンテキスト（.txt）。</strong>Markdown の記号（<code>#</code>、<code>|</code> など）は読み上げの邪魔になるので不使用。</li>
+    <li><strong>文字とレイアウトは OCR、最後の並べ方と意味づけは LLM。</strong>役割を分け、互いに補う形。</li>
+    <li>旧字体・歴史的仮名遣いなど古い日本語への特別な対応は対象外。</li>
+    <li>発表者ノートは出力の対象外。</li>
+  </ul>
+</section>
+
+<section aria-labelledby="overview">
+  <h2 id="overview">2. 全体の流れ</h2>
+  <p>入力の形式によって、2 つの経路に分かれる。</p>
+
+  <h3>見た目で処理する経路（PDF・画像・PowerPoint・Word）</h3>
+  <ol class="flow">
+    <li><strong>PDF への統一</strong>PowerPoint・Word は LibreOffice（ヘッドレス）で PDF に変換。画像はそのまま 1 ページとして扱う形。</li>
+    <li><strong>ページごとの画像化</strong>pypdfium2 で 200 dpi の画像に変換。同時に、PDF に埋め込まれた文字データ（テキスト層）も取り出し。</li>
+    <li><strong>OCR でレイアウトと文字の読み取り</strong>国立国会図書館の NDLOCR-Lite で、レイアウトを認識し、行ごとの文字・座標・縦書きか横書きか・読む順番を取得。</li>
+    <li><strong>LLM で再構成</strong>ページ画像と、上の文字情報をまとめて LLM（既定は Claude Sonnet 5.5。<a href="#cost">8 章</a>）に渡し、読む順番・見出し・表の文章化・図の説明の組み立てを依頼。ページは 4 つずつ並行処理。</li>
+    <li><strong>区切りを付けて結合</strong>各ページの先頭に「3ページ目（全10ページ）」「5枚目（全12枚）」の行を付けて 1 つのテキストに結合。</li>
+  </ol>
+
+  <h3>構造で処理する経路（Excel・HTML）</h3>
+  <ol class="flow">
+    <li><strong>構造の取り出し</strong>Excel はセル番地と値の一覧、HTML は不要な要素と属性を除いたタグ付きの本文に。画像化はなし。</li>
+    <li><strong>LLM で再構成</strong>同じ出力ルールで、読み上げ用テキストに再構成。長いものは区切って並行処理。</li>
+  </ol>
+</section>
+
+<section aria-labelledby="visual">
+  <h2 id="visual">3. PDF・画像・PowerPoint・Word の処理</h2>
+
+  <h3>OCR と LLM の組み合わせ</h3>
+  <table>
+    <thead><tr><th scope="col">方法</th><th scope="col">得意なこと</th><th scope="col">苦手なこと</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">OCR だけ（NDLOCR-Lite）</th><td>文字そのものの正確さ。縦書き・手書き・2段組の読み順も相当よい。</td><td>表が列ごとにばらばらになる。濃い色の背景の上の文字を読み落とす。図の説明はできない。</td></tr>
+      <tr><th scope="row">PDF の埋め込みテキストだけ</th><td>Word・PowerPoint から作った PDF なら完全に正確。</td><td>スキャンした PDF では文字化けしていることが多い。読む順番の情報がない。</td></tr>
+      <tr><th scope="row">LLM の画像認識だけ</th><td>レイアウト・表・図の理解。</td><td>細かい文字を読み違える・それらしい文字で埋める恐れがある。</td></tr>
+    </tbody>
+  </table>
+  <p><strong>文字の根拠は OCR と埋め込みテキスト、レイアウトと読む順番の下書きは OCR、最後の並べ方と意味づけ（見出し・表・図）は LLM</strong>という分担。LLM には「明らかな誤認識だけを画像を見て直す」「どちらも読み落とした文字は画像から補う」と指示している。</p>
+
+  <h3>LLM に渡すもの（1 ページにつき 1 回の呼び出し）</h3>
+  <ul>
+    <li>ページ画像（長辺 2000px に縮小した JPEG）</li>
+    <li>OCR 結果：OCR が決めた読む順番に並べた行（まとまりや表の区別は渡さない）。1 行につき <code>[行番号] (左,上)-(右,下) 縦/横 テキスト</code> の形式。座標があるので、段組みや囲みの位置関係を LLM が判断可能。</li>
+    <li>埋め込みテキスト：「正確な場合も文字化けしている場合もあるので、画像と照らし合わせて正しいほうを使う」という注記付き。</li>
+    <li>PowerPoint の場合は、スライドの文字と画像の代替テキスト（<a href="#pptx">4 章</a>）。</li>
+    <li>Word と PDF の場合は、PDF に残っている図の代替テキスト（タグ付きの PDF の <code>Alt</code>。Word で設定した代替テキストは、PDF にするときに引き継がれる）。</li>
+  </ul>
+
+  <h3>レイアウトについての指示（要点）</h3>
+  <ul>
+    <li>段組み・縦書きと横書きの混在・囲み記事・図のキャプションを正しく扱い、人が読む自然な順番にすること。段の途中で別の段の文を混ぜないこと。</li>
+    <li>柱（各ページ上部の繰り返し見出し）、スライドのフッター、スライド番号は省くこと。</li>
+    <li>紙面にページ番号が印刷されていれば、最初の行に「紙面のページ番号：38」（見開きなら「38、39」）と書くこと。印刷されていなければ何も書かないこと。ファイル上のページ順と、紙面の番号が違うことがあるため。指示に反して「ページ番号はありません」と書かれた行は、プログラム側で除去。</li>
+  </ul>
+</section>
+
+<section aria-labelledby="pptx">
+  <h2 id="pptx">4. PowerPoint 固有の処理</h2>
+  <p>PDF に変換する前に、python-pptx で PowerPoint ファイルを直接読み、次の情報を取っておく。</p>
+  <h3>非表示スライドと番号の対応</h3>
+  <p>LibreOffice は<strong>非表示スライドを PDF に含めない</strong>。そのまま数えると、非表示スライドより後ろの番号が 1 つずつずれてしまう。そこで、ファイル上の全スライドと「非表示かどうか」を読み、表示スライドの順に PDF のページを対応させる。</p>
+  <ul>
+    <li>見出しの番号は PowerPoint 上の番号（非表示を含めた通し番号）。全体の枚数も非表示を含めた数。</li>
+    <li>非表示スライドの位置には「非表示のスライドです。」とだけ書き、中身は省略。</li>
+    <li>表示スライドの数と PDF のページ数が合わないときは、警告を出して単純な連番に。</li>
+  </ul>
+  <h3>スライド上の文字</h3>
+  <p>図形・グループ図形・表から文字を取り出し、「正確だが並び順はレイアウトと一致しない。画像に見えない文字があれば描画で欠けたものなので補う」と注記して渡す。LibreOffice の描画で文字があふれたり欠けたりしても、内容が落ちないようにするため。</p>
+  <h3>画像の代替テキスト</h3>
+  <p>図形に設定された代替テキスト（<code>descr</code> 属性）を渡す。グラフの数値などは画像からは読めないことが多いので、図の説明の正確さが上がる。</p>
+  <h3>発表者ノート</h3>
+  <p>出力しない方針のため、読み取らない。</p>
+</section>
+
+<section aria-labelledby="structured">
+  <h2 id="structured">5. Excel・HTML の処理</h2>
+  <h3>Excel（.xlsx）</h3>
+  <ul>
+    <li>openpyxl で、表示されているシートだけの読み込み（非表示シートは除外）。</li>
+    <li>値のあるセルを <code>A1: 値 | B1: 値</code> の形で行ごとに並べ、結合セルの範囲も付加。</li>
+    <li>値は保存されている計算結果を使う。計算結果が保存されていないセル（Excel 以外のツールで作ったファイルに多い）は数式を渡し、計算は LLM に任せる形。</li>
+    <li>300 行ごとに区切って並行処理し、シートごとに「シート「売上」」の見出しでまとめて出力。</li>
+  </ul>
+  <h3>HTML</h3>
+  <ul>
+    <li>BeautifulSoup で script・style・iframe などを取り除き、属性は alt・colspan・rowspan・scope・role・aria-label・lang だけを保持。</li>
+    <li>本文を中心にし、ナビゲーション・パンくず・SNS ボタン・フッターの定型リンクは省くよう指示。リンクは文中の言葉として残し、URL は省略。</li>
+    <li>4 万文字を超える場合は、body 直下の要素の境目で分割。</li>
+  </ul>
+</section>
+
+<section aria-labelledby="output">
+  <h2 id="output">6. 出力テキストの書き方</h2>
+  <p>すべての形式で共通のルールを LLM に渡している。</p>
+  <ul>
+    <li>Markdown などの記号で装飾しないこと。見出しは単独の行にし、前に空行を入れること。</li>
+    <li>本文は段落ごとにつなげること（行の折り返しで文を切らない）。</li>
+    <li>箇条書きは行頭に「・」、番号付きは「1. 」。</li>
+    <li>表はそのまま並べず、「〜についての表。〇行。」と一言添えてから、行ごとに「項目名：値、項目名：値。」の文章にすること。</li>
+    <li>文字以外の要素は、内容理解に必要なものだけ「［図：〜］」と短く説明すること。</li>
+    <li>元の文書に書かれていないことは書かないこと。ページの向き・読む順番・レイアウトの説明や、内容の要約・補足を足さないこと（足してよいのは、図の説明と表の一言だけ）。</li>
+    <li>ページの最初や最後で文が途中で切れていたら、切れたところまでをそのまま書くこと。続きを推測して補ったり、文を締めくくったりしないこと。</li>
+  </ul>
+  <h3>出力例（PowerPoint）</h3>
+<pre>4枚目（全6枚）
+
+導入前と導入後
+
+導入前
+
+・紙の資料を読み上げてもらう必要があった
+
+
+5枚目（全6枚）
+
+料金プラン
+
+料金プランについての表。2行。
+プラン：ライト、月額：500円、変換ページ数：100ページ。
+プラン：スタンダード、月額：1,500円、変換ページ数：500ページ。</pre>
+  <p>区切りの行は「〇ページ目（全〇ページ）」「〇枚目（全〇枚）」の形にそろえているので、テキストエディタで「ページ目」「枚目」を検索すると区切りから区切りへ移動できる。区切りの間は 2 行空けている。</p>
+  <h3>読み方の形式（表示とダウンロードのとき）</h3>
+  <p>保存している本文では、図の説明を「［図：〜］」、区切りの行を「3ページ目（全16ページ）」の形で持っている。かっこは、スクリーンリーダーの記号の読み上げ設定によって「ひだりかくかっこ」のように読まれて耳障りになったり、逆に黙って飛ばされて図の説明の終わりが分からなくなったりする。そこで、表示とダウンロードのときに次の 2 つから選べるようにしている。画面では「図の説明とページの区切りを記号で囲む」のチェックボックス 1 つで切り替え、説明はマウスを載せたときに出す（読み上げではチェックボックスに続けて読む）。（既定は「ことばで示す」。選択はブラウザに保存）。</p>
+  <table>
+    <thead><tr><th scope="col">形式</th><th scope="col">図の説明</th><th scope="col">区切りの行</th><th scope="col">向いている人</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">ことばで示す</th><td>図の説明：〜。（二文以上なら最後に「図の説明ここまで。」）</td><td>1ページ目、全16ページ中。／2ページ目。</td><td>記号を読まない設定のスクリーンリーダーの利用者など、多くの人</td></tr>
+      <tr><th scope="row">記号で囲む</th><td>［図：〜］</td><td>1ページ目（全16ページ）／2ページ目</td><td>点字ディスプレイで読む人、記号もすべて読み上げる設定の人</td></tr>
+    </tbody>
+  </table>
+  <p>どちらの形式でも、次の 2 つを行う。</p>
+  <ul>
+    <li><strong>空行の除去。</strong>空行があると、スクリーンリーダーが「空行」と読んだり、読み進めるときに止まったりするため。ただし、ページ（枚）の境目、つまり区切りの行の前にだけは空行を 1 つ残し、境目を分かりやすく。</li>
+    <li><strong>全体のページ数は最初の区切りの行にだけ。</strong>毎ページ「全21枚中」と聞くのは冗長なので、2 枚目以降は「2枚目。」だけ。</li>
+  </ul>
+  <p>置き換えは画面の中で行い（<code>frontend/src/format.ts</code> の <code>applyReadingStyle</code>）、LLM は呼ばないので料金はかからない。［写真：〜］のように種類名が違うものも「写真の説明：」になる。本文中に出てくる「12ページ目（全16ページ）の話」のような文は、区切りの行ではないので置き換えない。チャットで直すときは、保存している形のまま LLM に渡す。どちらが聞きやすいかは、実際のスクリーンリーダーで聞いて確かめるのが確実。</p>
+</section>
+
+<section aria-labelledby="chat">
+  <h2 id="chat">7. チャットによる修正</h2>
+  <p>変換後、画面のチャットで「3枚目の表をもっと短く」「〇〇は何と書いてある？」のように指示や質問ができる。API は <code>POST /api/documents/{id}/chat</code>。過去に変換した文書も、一覧から開いて同じように直せる。</p>
+  <h3>しくみ</h3>
+  <ul>
+    <li><strong>差分だけの返却。</strong>LLM にはテキスト全体を書き直させず、構造化出力（JSON スキーマ）で <code>{"reply": 返事, "edits": [{"old": 置き換え前, "new": 置き換え後}]}</code> の形で返させる。サーバーが <code>old</code> を探して置き換える方式。出力が短く安くなり、触っていない部分（ページの区切りなど）が勝手に変わらない利点。</li>
+    <li><code>old</code> がテキスト中に 1 回だけ現れる場合だけ適用し、見つからない・複数ある編集は適用せず、返事にその旨を付け足す形。</li>
+    <li>区切りの行は、利用者が明示的に頼まない限り変えないよう指示。</li>
+    <li>質問への答えだけのときは <code>edits</code> が空になり、テキストはそのまま。</li>
+    <li>元の資料の画像はチャットには渡さない。画像を見ないと分からないことは、そう答えるよう指示。</li>
+  </ul>
+  <h3>費用の見積もり</h3>
+  <p>ファイルを選ぶと、変換する前に費用の見積もりを出す（<code>backend/estimate.py</code>、<code>POST /api/estimate</code>）。LLM は呼ばないので、見積もり自体に料金はかからない。費用は次の 2 つで決まるので、それぞれを変換前に分かる数から計算する。</p>
+  <ul>
+    <li><strong>LLM に渡す量（入力）：</strong>ページの画像・OCR の結果・埋め込みテキスト。1 ページあたり約 3,300 トークン＋そのページの文字数の約 1.6 倍。指示文（約 850 トークン）はキャッシュされる前提で計算（最初の 4 回は書き込み、残りは読み込み）。</li>
+    <li><strong>LLM が書く量（出力）：</strong>出来上がる本文の文字数の約 0.95 倍のトークン＋1 ページ 40 トークン。</li>
+  </ul>
+  <p>文字数は、PDF・Word・PowerPoint に埋め込まれた文字（空白を除く）を数える。埋め込みの文字が 30 字未満のページ（スキャンしたページなど）は、そうしたページから最大 3 ページを等間隔に選んで OCR をかけ、1 ページの平均を残りにも当てはめる（全ページを OCR すると 1 ページ 5 秒ほどかかるため）。画像は OCR で数える。PowerPoint の非表示スライドは LLM に渡さないので数えない。見積もり中は、変換と同じしくみ（<code>job_id</code> と <code>/api/progress</code>）で、いまの工程（Word・PowerPoint を PDF にする → 埋め込まれた文字を数える → 文字のないページを読み取る（OCR）→ 費用を計算する）と何ページ目か、経過秒数を画面に出す（毎秒変わるので読み上げはしない）。料金は係数のばらつきと図の説明の増減を見込み、計算値の 0.8〜1.3 倍の幅で出す。Excel・HTML はファイルの文字数から計算するが、記録が少ないので 0.5〜1.5 倍の幅にしている。</p>
+  <p>画面では見積もりを 1 行で出す（例：「見積もり 約 2.0〜3.2 円（ゆっくりなら約 1.0〜1.6 円）」）。読み上げでは同じ内容を 1 文で読む。</p>
+  <p>係数は実際の変換の記録（6 枚・16 ページ・21 枚の 3 件）から決めた。この 3 件を見積もると、16 ページの PDF（実際 47.2 円）は 36〜59 円、21 枚の PowerPoint（実際 36.7 円）は 26〜42 円、6 枚の PowerPoint（実際 8.0 円）は 5.5〜8.9 円で、どれも幅に入った。確認のため変換した 2 ページの Word は、見積もり 2.9〜4.7 円に対して実際 4.3 円。</p>
+
+  <h3 id="progress">変換の工程の表示</h3>
+  <p>変換中は、工程（Word・PowerPoint の PDF 化 → ページの画像化 → 文字の読み取り（OCR）→ LLM による読み上げ用の書き直し → 保存。Excel・HTML は 内容の取り出し → LLM による書き直し → 保存）を一覧で出し、いまの工程と、OCR・LLM の工程では何ページ終わったかを示す。画面は変換を始めるときに番号（job_id）を送り、変換中は 1 秒ごとに <code>GET /api/progress/&lt;番号&gt;</code> で問い合わせる。OCR は全ページを 1 回で読むので、出力ファイルの数を数えて進み具合にしている。読み上げは工程が変わったときだけ行い、ページ数の更新は読まない（うるさくなるため）。</p>
+  <p>LibreOffice は設定フォルダを同時に 1 つしか使えないため、呼ぶたびに作業フォルダの中に別の設定フォルダを作って使うようにしている（別々のファイルを同時に変換する場合のため。同じファイルは下の「準備の使い回し」で 1 回にまとめている）。</p>
+
+  <h3>変換時間の記録</h3>
+  <p>変換にかかった時間を文書ごとに記録し（<code>documents.conversion_seconds</code>）、結果の欄と「変換履歴」に出す。すぐの変換はファイルを受け取ってから保存し終えるまで、ゆっくり変換は送ってから保存されるまで（Batch の順番待ちを含む）の時間。この記録を始める前に変換した文書には、時間は出ない。</p>
+
+  <h3>ゆっくり変換（料金が半分）</h3>
+  <p>変換するときに「変換の速さ」を選べる。「ゆっくり」を選ぶと、各社の Batch API（Anthropic と OpenAI。Gemini はまだ使えない）でまとめて頼み、入力・出力とも料金が半分になる。代わりに、終わるまで数分〜最長 24 時間かかる（1 ページの画像で約 2 分半、0.36 円。すぐの変換では 0.73 円）。出来上がる本文は、すぐ返事を待つ変換と同じ形（同じ準備・同じ指示文・同じ組み立てを使う。<code>pipeline.make_plan</code> / <code>assemble</code>）。</p>
+  <ul>
+    <li><strong>流れ：</strong>送ると、サーバーが準備（PDF にする・ページを画像にする・OCR）をして、全ページの頼みごとを 1 つの Batch にまとめて送る（<code>backend/jobs.py</code>）。組み立てに要るもの（元のファイル・元のページの画像・頼みごと）は <code>data/jobs/&lt;番号&gt;/</code> に残し、仕事の状態は DB の <code>jobs</code> 表に記録する。サーバーは 30 秒ごとに Batch の状態を確かめ、終わったら結果を組み立てて「変換履歴」に保存。</li>
+    <li><strong>ページを閉じても継続：</strong>待つのはサーバーなので、ブラウザを閉じても、サーバーを再起動しても、送ったものは続きから受け取り可能（準備の途中で止まったものだけは失敗として残り、やり直し）。</li>
+    <li><strong>画面：</strong>「ゆっくり変換」に、準備の工程、または何ページ終わったかを出す。終わると結果を開く（フォーカスは結果の見出しへ移り、読み上げで知らせる）。ただし別の結果を見ている・ファイルを選んでいる・変換中のときは、勝手に画面を切り替えず、「ゆっくり変換」の欄に「結果を表示」ボタンを出して知らせる。結果は「変換履歴」にも入る。取り消しは確認のあと（送ったあとに取り消しても、終わっていた分の料金はかかる）。</li>
+    <li><strong>失敗した分：</strong>Batch で失敗したり断られたりしたページは、すぐ返事を待つ呼び方で頼み直す（そのページだけ通常の料金）。Batch API ではモデルの自動切り替え（fallbacks）が使えないため。</li>
+    <li><strong>見積もり：</strong>「ゆっくり」を選んでいるときは、半額の見積もり。</li>
+  </ul>
+
+
+  <h3>ページ画像の大きさ</h3>
+  <p>LLM に渡すページの画像は長辺 2000px。小さくすると入力の料金は下がるが、OCR の読み違いを画像で直す処理と、グラフの目盛りや図の中の小さい文字の読み取りが落ちる。数字と図の説明の正確さを優先して、2000px を採用。</p>
+  <table>
+    <thead><tr><th scope="col">長辺</th><th scope="col">料金（7 ページ）</th><th scope="col">2000px との違い</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">2000px（採用）</th><td>25.8 円</td><td>—</td></tr>
+      <tr><th scope="row">1568px</th><td>22.5 円（−13%）</td><td>OCR の読み違い（「503,196円」→「508,196円」）が残る</td></tr>
+      <tr><th scope="row">1280px</th><td>21.4 円（−17%）</td><td>グラフの説明から目盛りの年が抜ける</td></tr>
+    </tbody>
+  </table>
+  <p>本文の文字は、どの大きさでもほぼ同じ（OCR の結果と埋め込みテキストを一緒に渡すため）。料金の差は 1 ページ 0.5 円ほど。</p>
+
+  <h3>PDF を扱う部品（PDFium）と同時の処理</h3>
+  <p>PDF を画像にしたり文字を数えたりする部品（PDFium、<code>pypdfium2</code>）は、同時に複数のスレッドから使うとメモリが壊れる（<code>malloc(): unaligned tcache chunk detected</code>）。そのため PDF を開く・描く・閉じるは 1 つずつ順に行う（<code>pipeline.PDFIUM_LOCK</code>）。PDF を描く時間は OCR や LLM に比べて短いので、順番にしても全体はほとんど遅くならない。</p>
+  <p>万一サーバーが落ちても、コンテナごと終わるようにして（開発用の <code>--reload</code> を使わない）、Docker が自動で立ち上げ直す。Apple の container には自動で立ち上げ直すしくみがないので、そのときは <code>bash install.sh</code> でもう一度起動する。</p>
+
+  <h3>準備の使い回し</h3>
+  <p>ファイルを選ぶと、サムネイルと見積もりが同時に作られ、そのあと変換が行われる。ファイルの中身（SHA-256）ごとに作業フォルダを 1 つ作り、PDF・ページの画像（200dpi）・OCR の結果をそこに置いて、サムネイル・見積もり・変換で使い回す（<code>backend/pipeline.py</code> の <code>Prepared</code>）。</p>
+  <ul>
+    <li>PDF にする・ページを画像にする・OCR をかける、の処理ごとに鍵をかけている。サムネイルと見積もりが同時に同じ PDF を頼んでも、LibreOffice は 1 回だけ動き、もう片方は出来上がるのを待って使う形。</li>
+    <li>見積もりで OCR をかけたページは、変換では読み直さない（残りのページだけ OCR をかける）。見積もりで全ページを読んだ文書では、変換時の画像化と OCR は不要。</li>
+    <li>作業フォルダはコンテナの一時領域（<code>/tmp/yomiokoshi-prep</code>）に置き、1 時間使わなかったものは消す。中身が同じなら名前が違うファイルでも使い回し。</li>
+  </ul>
+  <p>LLM の料金は変わらない。短くなるのは待ち時間だけ。</p>
+
+  <h3>指示文のキャッシュ</h3>
+  <p>変換ではページ（区切り）ごとに LLM を呼び、毎回同じ指示文（system、ページを読む指示は約 850 トークン）を送る。この指示文はキャッシュされ、2 回目以降の呼び出しでは指示文の入力が安くなる。Anthropic では指示文にキャッシュの印（<code>cache_control</code>）を付けている（<code>backend/llm/anthropic_api.py</code>）。料金は入力の 1/20（1M トークンあたり 0.10 ドル。最初の 1 回は書き込みで 1.25 倍）、キャッシュは 5 分で切れる。OpenAI と Gemini は、印を付けなくても自動でキャッシュする。同時に 4 ページずつ呼ぶので、最初の 4 回は書き込みになり、その後のページから読み込みになる。1 ページの画像の変換で、1 回目は 0.73 円（書き込み 847 トークン）、2 回目以降は 0.42 円（読み込み 847 トークン。Claude Sonnet 5.5 の場合）。16 ページの文書なら、変換費用全体の 1 割弱が安くなる見込み。ページの画像や OCR の結果はページごとに違うので、キャッシュできない。チャットでは本文もキャッシュの対象。</p>
+
+  <h3>元のファイル</h3>
+  <p>アップロードした元のファイルは、DB ではなく <code>data/originals/&lt;文書の番号&gt;</code> に保存し（大きいファイルもあるため）、画面の「元のファイルをダウンロード」でアップロードしたときの名前のまま取り出せる。文書を削除すると一緒に消す（文書の番号は使い回されるため、残すと別の文書の元ファイルとして出てしまう）。この機能より前に変換した文書には残っていない。</p>
+
+  <h3>元のページの画像と見比べる</h3>
+  <p>ページごとに画像にして読む形式（PDF・PowerPoint・Word・画像）は、変換に使ったページの画像を長辺 1400px の JPEG（品質 80、1 ページ 30KB 前後）にして保存する（<code>page_images</code> 表、文書を消すと一緒に消える）。非表示のスライドと、この機能より前に変換した文書には画像がない。Excel・HTML は画像にしないので対象外。</p>
+  <ul>
+    <li><strong>横のパネル：</strong>本文は 1 列のまま表示し、右に「元のページ」と「チャットで修正」をタブで切り替えるパネルを置く（狭い画面では本文の下）。本文が狭くならず、画像が本文の下に回ることもない。パネルは画面に貼り付く（sticky）ので、長い本文をスクロールしても見えたまま（画面の高さが足りないときは貼り付けない）。</li>
+    <li><strong>今読んでいるページ：</strong>本文の区切りの行（「3ページ目、全16ページ中。」など）のうち、画面の上から 3 分の 1 を過ぎたものを今のページとして、その画像を自動で出す。本文は 1 つのテキストのままで、区切りの行にだけ目印。</li>
+    <li><strong>キーボードでの見比べ：</strong>「前へ」「次へ」で、画像と一緒に本文もそのページの区切りの行まで動き、そこにフォーカスが移る。「〜の画像を別ウィンドウで開く」は普通のリンクで、同じ名前の小さなウィンドウを使い回すので、本文の横に置いておけばページを替えても同じウィンドウで見比べ可能。</li>
+    <li><strong>大きさ：</strong>「標準」ではページ全体が画面の高さに収まるように、「大」（または画像をクリック）では画面の幅いっぱい（最大 1800px）まで広げて本文と画像を半分ずつにし、細かい字まで読める大きさに。</li>
+    <li><strong>読み上げ：</strong>読み取りの誤りを目で探すための補助なので、画像は読み上げの対象から外している（<code>aria-hidden</code>）。ページが切り替わっても、読み上げでの通知はなし。</li>
+  </ul>
+
+  <h3>LLM を呼べなかったとき</h3>
+  <p>API のクレジット残高が尽きると、Anthropic API は 400 で「Your credit balance is too low」を、OpenAI API は 429 で <code>insufficient_quota</code> を返す。サーバーはこれを見分けて 402 を返し、画面は「エラー：API のクレジットが足りません」と、その会社の管理画面でチャージしてからやり直すよう案内する（エラーは <code>role="alert"</code> なので、すぐ読み上げられる。チャットの指示は入力欄に戻し、保存済みの変換結果や版はそのまま残る）。API キーがない・誤っている、利用回数の上限（429）、各社の混雑（503）も、会社ごとに原因の分かる文にしている（<code>backend/llm/</code> の各社の部品と、<code>backend/api.py</code> の <code>claude_error</code>）。残高そのものを API から取る方法は見当たらないため、残高の表示はしていない。</p>
+
+  <h3>画面での置き方</h3>
+  <p>変換結果は、上から「この文書について」（料金・変換時間・版・ダウンロード）、「表示設定」（記号で囲む・元のページを横に表示する・画像の大きさ）、本文の順に並べる。料金の内訳や設定の説明は、開け閉めできる説明（<code>&lt;details&gt;</code>）で示す（マウスを載せないと見えない <code>title</code> は使わない。タッチの画面やキーボードでも読める）。チャットは横のパネルのタブで開く（元のページの画像がないときは「チャットで修正」ボタンで開き、本文の横に出す）。やりとりの欄は欄の中だけスクロールするので、キーボードでもスクロールできるようにフォーカスを受ける。本文の 1 行は、パネルがないときは目で読みやすいよう全角 46 字ほどで折り返す。</p>
+
+  <h3>保存と版（バージョン）</h3>
+  <p>変換結果は、サーバーの SQLite（<code>data/yomiokoshi.sqlite3</code>。<code>install.sh</code> で入れたときは <code>~/yomiokoshi-data/data</code>、開発用はリポジトリ直下の <code>data/</code> を、コンテナの <code>/data</code> に割り当て）に保存する。保存するものは次の 3 つ。</p>
+  <ul>
+    <li><strong>文書</strong>：元のファイル名、ページ数、1 ページ目のサムネイル、変換の料金、いま「使用する版」。元のファイルそのものは DB には入れず、<code>data/originals/</code> に保存。</li>
+    <li><strong>版</strong>：変換したものが第 1 版。チャットで本文が書き換わるたびに、新しい版を足す。古い版は消さず、どの版をもとに直したか（親の版）と、そのときの指示も記録。</li>
+    <li><strong>やりとり</strong>：チャットの指示と返事。返事には、その回の料金と、作った版の番号も記録。</li>
+  </ul>
+  <p>画面の「使用する版」で版を選ぶと（<code>PUT /api/documents/{id}/current-version</code>）、表示・ダウンロード・次の修正がその版になる。古い版を選んで直すと、その版から枝分かれした新しい版ができる（例：第 1 版から直した第 4 版には、第 2 版で足した文は入らない）。ダウンロードするファイル名には、第 2 版以降なら「_第3版」のように版の番号を付ける。</p>
+  <p>これまでの変換は「変換履歴」の一覧（<code>GET /api/documents</code>）から開ける（<code>GET /api/documents/{id}</code>）。</p>
+  <p>一覧の「削除」で、文書をすべての版・やりとりと一緒に消せる（<code>DELETE /api/documents/{id}</code>）。元に戻せないので、押すとその場に「削除しますか？ 元に戻せません」という確認と「削除」「キャンセル」のボタンを出し、「削除」にフォーカスを移す。ブラウザの確認ダイアログは使っていない（読み上げや操作の流れが途切れにくいように）。データベースの中身をまとめて消したいときは、<code>data/yomiokoshi.sqlite3</code> を消せば空の状態から始まる。</p>
+
+  <h3>記憶（会話履歴）の扱い</h3>
+  <p>長い文脈は扱わない前提で、膨らまないようにしている。やりとりはすべて保存するが、LLM に渡すのはその一部だけ。</p>
+  <ul>
+    <li>毎回渡すのは、<strong>直す版の本文の全文</strong>と、<strong>直近 3 往復の会話</strong>だけ。1 発言は 1000 文字まで。</li>
+    <li>会話は、<strong>直す版に至る流れのやりとりだけ</strong>を使う。別の枝の版を作ったやりとりは渡さない。渡すと、LLM が「さっき足した文が消えている」と考えて、選んだ版にもその修正をやり直してしまうことがあるため。あわせて、頼まれていない過去の修正をやり直さないよう、プロンプトでも指示。</li>
+    <li>本文は常に版の全文を渡すので、古い会話を捨てても、それまでの修正内容は保持。</li>
+    <li>本文はプロンプトキャッシュの対象。修正せずに質問を続けるあいだは、2 回目以降の入力料金が安くなる。</li>
+  </ul>
+</section>
+
+<section aria-labelledby="cost">
+  <h2 id="cost">8. 料金の計算</h2>
+  <p>モデルは、画面の設定（歯車）で Claude Sonnet 5.5（既定）、GPT-6.2 Sol、Gemini 3.8 Flash から選ぶ。選んだモデルは、読み上げテキストの生成とチャットの両方で使う。Claude Sonnet 5.5 で安全上の理由で応答が断られたときは、サーバー側のフォールバック機能で別モデルが応答することがあり、その場合は応答したモデルの料金で計算する。100 万トークンあたりの料金は次のとおり（2026年12月19日時点）。</p>
+  <table>
+    <thead><tr><th scope="col">項目</th><th scope="col">Claude Sonnet 5.5</th><th scope="col">GPT-6.2 Sol</th><th scope="col">Gemini 3.8 Flash</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">入力</th><td>2.00 ドル</td><td>2.00 ドル</td><td>0.75 ドル</td></tr>
+      <tr><th scope="row">出力（思考を含む）</th><td>10.00 ドル</td><td>10.00 ドル</td><td>3.75 ドル</td></tr>
+      <tr><th scope="row">キャッシュからの読み込み</th><td>0.10 ドル</td><td>0.10 ドル</td><td>0.075 ドル</td></tr>
+      <tr><th scope="row">キャッシュへの書き込み</th><td>2.50 ドル（5 分）</td><td>2.50 ドル（30 分）</td><td>なし</td></tr>
+    </tbody>
+  </table>
+  <p>API の応答に含まれるトークン数から計算し、変換・チャットのたびに画面に表示する。円は 1 ドル 150 円で換算した目安で、レートは環境変数 <code>USD_JPY</code> で変えられる。料金表は <code>backend/models.yaml</code> にあり（100 万トークンあたりのドル）、価格改定時はここを直す。</p>
+  <p>参考：画像 1 ページの変換で約 0.6〜1.5 円、PowerPoint 5 枚で約 8 円、チャット 1 回で約 0.3〜0.8 円（2026年12月5日の実測）。</p>
+</section>
+
+<section aria-labelledby="system">
+  <h2 id="system">9. システム構成</h2>
+  <table>
+    <thead><tr><th scope="col">部分</th><th scope="col">技術</th><th scope="col">場所</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">画面</th><td>React + Vite + TypeScript</td><td><code>frontend/</code>、http://localhost:5180</td></tr>
+      <tr><th scope="row">API</th><td>FastAPI（<code>/api/convert</code>、<code>/api/thumbnail</code>、<code>/api/documents/…</code>）</td><td><code>backend/api.py</code>、http://localhost:8020</td></tr>
+      <tr><th scope="row">変換処理</th><td>NDLOCR-Lite、pypdfium2、LibreOffice、python-pptx、openpyxl、BeautifulSoup、Anthropic・OpenAI・Gemini の API</td><td><code>backend/pipeline.py</code></td></tr>
+      <tr><th scope="row">保存</th><td>SQLite（文書・版・やりとり）</td><td><code>backend/store.py</code>、<code>data/yomiokoshi.sqlite3</code></td></tr>
+      <tr><th scope="row">起動</th><td>自分の PC で使うとき：画面と API を 1 つにまとめたコンテナ（Apple の container もしくは Docker）。開発用：Docker Compose（プロジェクト名 <code>yomiokoshi</code>）</td><td><code>install.sh</code>、<code>Dockerfile</code>、<code>compose.yaml</code></td></tr>
+    </tbody>
+  </table>
+  <p>ファイルは画面にドラッグ＆ドロップするか、ファイル選択ボタン（キーボード・スクリーンリーダーで操作できる通常の入力欄）で選ぶ。選んだ時点で、1 ページ目（1 枚目のスライド）のサムネイルを表示する。画像はブラウザ内でそのまま表示し、PDF・Word・PowerPoint は <code>POST /api/thumbnail</code> でサーバーが 1 ページ目を幅 480 ピクセルの PNG にする（Word・PowerPoint は LibreOffice で PDF にしてから。LLM は呼ばないので料金はかからない）。Excel・HTML はページがないので、形式名だけを表示する。</p>
+  <p>画面の右上の月（暗い表示のときは太陽）のボタンで、明るい表示と暗い表示を切り替える（読み上げでは「暗い表示、オン／オフ」）。暗い表示はブラウザ（localStorage の <code>theme</code>）に保存し、このページにも同じ配色を使う。</p>
+  <p>サムネイルの応答には、ヘッダー <code>X-Page-Count</code> でページ数（PowerPoint は非表示スライドを含む枚数）を付ける。画面はこれを使って、変換中に「経過 0:42／目安 1〜3分（6枚）」のように、経過時間と待ち時間の目安（1 ページあたり 10〜30 秒で計算）を出す。工程と何ページ終わったかは、「変換の工程の表示」（<a href="#progress">上</a>）のとおり別に示す。経過時間は読み上げ領域に入れず、読み上げは開始と終了のときだけにしている。</p>
+  <p>書体は BIZ UDPゴシック（Google Fonts から読み込み）、色はすべてコントラスト比を計算して決めたもの（<code>src/index.css</code> の先頭）。</p>
+  <p>同じ Docker 上の他のアプリと衝突しないよう、開発用（Compose）ではプロジェクト名を明示し、コンテナ名は固定せず、ホスト側ポート（5180・8020）は環境変数 <code>YOMIOKOSHI_FRONTEND_PORT</code>・<code>YOMIOKOSHI_BACKEND_PORT</code> で変えられるようにしている。API キーで課金される API なので、API のポートは 127.0.0.1 にだけ公開している。<code>install.sh</code> で入れたとき（コンテナ名は <code>yomiokoshi-app</code>）も開発用も、画面は 127.0.0.1 だけに公開する。開発用で LAN のほかの端末から使うときは、<code>.env</code> に <code>YOMIOKOSHI_FRONTEND_BIND=0.0.0.0</code> と書く。認証がないので、よそのサイトのページから送られた変換・削除などは、送り元（<code>Origin</code>）を見て断る。</p>
+  <p>コマンドラインからも使える：<code>cd backend &amp;&amp; uv run python pipeline.py 資料.pptx --out 出力先</code>（Word・PowerPoint は LibreOffice が必要なので、Docker のコンテナ内で実行する）。</p>
+</section>
+
+<section aria-labelledby="limits">
+  <h2 id="limits">10. 分かっている限界</h2>
+  <ul>
+    <li><strong>Word の描画で欠けた文字は補完不可。</strong>LibreOffice の描画が Word と違うことがあり、テストでは2段組の中の横に広い表の3列目が消えた。PowerPoint と違ってページと元の文字の対応が取れないため、未対応。</li>
+    <li><strong>図の説明は LLM が画像から書いたもの。</strong>OCR の裏付けがないため、ロゴの名前などに誤りが混じる場合あり。</li>
+    <li>処理時間は 1 ページあたり数十秒。変換が終わるまで画面は待ち状態。</li>
+    <li>チャットは元の画像を見ていないので、図の中身についての質問には答えられない場合あり。</li>
+    <li>古い形式（.ppt、.doc、.xls）には未対応。</li>
+  </ul>
+</section>
+
+<section aria-labelledby="tests">
+  <h2 id="tests">11. 検証の記録</h2>
+  <p>2026年12月5日に、手元の資料と、自作のテスト用ファイルで確認した。</p>
+  <table>
+    <thead><tr><th scope="col">資料</th><th scope="col">結果</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">国立国会図書館月報（縦書き・2段組）</th><td>段が混ざらず正しい順番。OCR の「Aー」「アーカイプ」も「AI」「アーカイブ」に修正された。写真の説明も付いた。</td></tr>
+      <tr><th scope="row">製品チラシ PDF（2ページ、濃い背景・表・図）</th><td>OCR だけでは抜けた紺色の背景の機能一覧表も読めた。埋め込みテキストは文字化けしていたが、画像と照合して正しく使い分けた。</td></tr>
+      <tr><th scope="row">PowerPoint（6枚、非表示スライド・表・代替テキスト付きグラフ）</th><td>非表示の3枚目があっても番号がずれない。グラフは代替テキストの数値で説明された。</td></tr>
+      <tr><th scope="row">昭和の年報の見開き（PDF にしたもの）</th><td>「紙面のページ番号：38、39」を正しく出力。</td></tr>
+      <tr><th scope="row">Word（2段組・表）</th><td>本文は正しい。表の3列目が LibreOffice の描画で欠けた（10 章）。</td></tr>
+      <tr><th scope="row">Excel・HTML</th><td>非表示シート・ナビゲーション・フッターが除かれ、表は行ごとの文章になった。</td></tr>
+      <tr><th scope="row">チャット</th><td>質問ではテキストが変わらず、修正の指示では指定箇所だけが変わった。</td></tr>
+      <tr><th scope="row">版の管理</th><td>第 1 版に戻して別の修正を頼むと、はじめは別の枝（第 2 版）の修正まで入ってしまった。会話を「直す版に至る流れ」だけに絞ってからは、頼んだ修正だけが入るようになった。第 2 版から直した第 5 版にも、第 2 版の修正と新しい修正だけが入った。</td></tr>
+    </tbody>
+  </table>
+</section>
+</main>
+
+<footer>
+  <p class="meta"><a href="/">よみおこしに戻る</a></p>
+</footer>
+</div>
+</body>
+</html>

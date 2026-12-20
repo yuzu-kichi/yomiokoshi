@@ -1,0 +1,45 @@
+# 画面と API を 1 つのコンテナにまとめたもの（自分のパソコンで使う人向け）。
+# 開発のときは compose.yaml（画面と API が別々で、書きかえがすぐ反映される）を使う。
+
+# 1. 画面を組み立てる
+FROM node:22-slim AS frontend
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+COPY docs/ /src/docs/
+RUN npm run build
+
+# 2. API。組み立てた画面も一緒に配る
+FROM python:3.12-slim
+
+# Word / PowerPoint を PDF にするための LibreOffice と、日本語を正しく描画するためのフォント
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libreoffice-writer libreoffice-impress fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    PATH="/opt/venv/bin:$PATH" \
+    YOMIOKOSHI_DATA_DIR=/data \
+    YOMIOKOSHI_STATIC_DIR=/static
+
+COPY backend/pyproject.toml backend/uv.lock ./
+RUN uv sync --frozen --no-install-project
+
+# 文字の読み取り（NDLOCR-Lite）のモデル（約 150 MB）を、組み立てのときに入れておく。
+# 入れておかないと、起動のたびに初めての OCR でダウンロードし直す（コンテナを作り直すと消えるため）。
+# ダウンロードと照合（SHA-256）は NDLOCR-Lite 自身の処理を使い、置き場所はパッケージの model/。
+RUN XDG_CACHE_HOME=/tmp/ndlocr python -c "import ocr, shutil, model_download as m; from pathlib import Path; d = Path(ocr.__file__).parent / 'model'; d.mkdir(exist_ok=True); [shutil.move(m.get_model_path(f, h, d), d / f) for f, h in m.MODELS.values()]" \
+    && rm -rf /tmp/ndlocr
+
+COPY backend/ ./
+COPY --from=frontend /src/frontend/dist /static
+
+EXPOSE 8000
+CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]

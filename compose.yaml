@@ -1,0 +1,53 @@
+# 情報保障アプリ（yomiokoshi）
+# ほかのアプリと同じ Docker 上で動かしても衝突しないように:
+# - プロジェクト名を明示（コンテナ・ネットワーク・ボリューム名に yomiokoshi- が付く）
+# - container_name は固定しない（Compose の自動命名に任せる）
+# - ホスト側ポートは他で使っていない番号を既定にし、.env で変更できるようにする
+# - API（backend）も画面（frontend）も、既定では 127.0.0.1（このパソコンの中）にだけ公開する。
+#   API へは frontend が Docker の中で転送する。
+#   家の LAN のほかの端末からも開きたいときは、.env に YOMIOKOSHI_FRONTEND_BIND=0.0.0.0 と書く。
+#   そのときは LAN の誰でも変換（API キーで課金）・閲覧・削除ができるので、閉じた LAN でだけ使う。
+name: yomiokoshi
+
+services:
+  backend:
+    build: ./backend
+    # Mac や Docker を再起動しても自動で立ち上げる（docker compose stop で止めたときはそのまま）
+    restart: unless-stopped
+    # --reload は付けない。付けると、落ちたときに中の処理だけが止まってコンテナは残り、
+    # 自動で立ち上げ直されない。コードを変えたら docker compose restart backend で反映する。
+    command: uvicorn api:app --host 0.0.0.0 --port 8000
+    # OpenAI のキー（OPENAI_API_KEY）と Gemini のキー（GEMINI_API_KEY）は、.env に書いたものをそのまま渡す（なくてもよい）。
+    # environment の ${…} はシェルの環境変数を .env より先に使うので、手元のシェルに別のキーがあっても混ざらないようにする
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # なくても起動する（見積もりはできるが、変換とチャットはできない）
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # 料金を円にするときのレート
+      USD_JPY: ${USD_JPY:-150}
+      YOMIOKOSHI_DATA_DIR: /data
+    volumes:
+      - ./backend:/app
+      # 変換結果・版・チャットの保存先（SQLite）。コンテナを作り直しても消えない。
+      - ./data:/data
+    ports:
+      - "127.0.0.1:${YOMIOKOSHI_BACKEND_PORT:-8020}:8000"
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      API_TARGET: http://backend:8000
+      DOCS_DIR: /docs
+      # localhost と .local の名前のほかに、画面を開くのに使うホスト名（カンマ区切り）
+      YOMIOKOSHI_ALLOWED_HOSTS: ${YOMIOKOSHI_ALLOWED_HOSTS:-}
+    volumes:
+      - ./frontend:/app
+      - ./docs:/docs:ro
+      - /app/node_modules
+    ports:
+      - "${YOMIOKOSHI_FRONTEND_BIND:-127.0.0.1}:${YOMIOKOSHI_FRONTEND_PORT:-5180}:5173"
+    depends_on:
+      - backend

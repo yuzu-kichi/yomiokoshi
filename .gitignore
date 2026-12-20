@@ -1,0 +1,16 @@
+out/
+.venv/
+__pycache__/
+*.pyc
+.env
+node_modules/
+dist/
+data/
+
+# macOS
+.DS_Store
+# サンプルを作り直すための作業用のもの（画像は pptx の中に入っている）
+samples/*-src/
+# デザインの依頼資料（アップロードした資料が写った画面の画像を含むので入れない）
+frontend/design-brief/
+*.tsbuildinfo
