@@ -324,7 +324,14 @@ uninstall() {
   fi
   say ""
   say "最後に、このフォルダ（$(pwd)）をゴミ箱に入れてください。"
-  say "組み立てに使った部品（python・node・ghcr.io/astral-sh/uv のイメージ）と、Apple の container 自体は残しています。"
+  # 残したものは、片づけたしくみに合わせて書く（Docker だけの人に Apple の container の話をしない）
+  local kept=""
+  case "$engines" in
+    *container*docker*|*docker*container*) kept="Apple の container と Docker" ;;
+    *container*) kept="Apple の container" ;;
+    *docker*) kept="Docker" ;;
+  esac
+  [ -z "$kept" ] || say "組み立てに使った部品（python・node・ghcr.io/astral-sh/uv のイメージ）と、${kept} 自体は残しています。"
 }
 
 usage() { die "使い方：bash install.sh（準備）、--start（起動）、--stop（止める）、--key（API キーを入れ直す）、--uninstall（取り除く）。ポートを変えるときは --port 番号 を付けます。"; }

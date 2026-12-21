@@ -285,6 +285,14 @@ def result_path(job_dir: Path, i: int) -> Path:
     return job_dir / "results" / f"{i:05d}.json"
 
 
+def write_result(job_dir: Path, i: int, result: dict) -> None:
+    """区切りの結果を書く。別の名前に書いてから置き換えるので、読む側が書きかけ（空のファイル）を見ることはない。"""
+    path = result_path(job_dir, i)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(result, ensure_ascii=False))
+    tmp.replace(path)
+
+
 def job_usage(job: dict) -> Usage:
     """仕事のモデルと呼び方で、使用量を数える入れ物を作る。"""
     usage = Usage(model=job["model"] or llm.default_model().id)
@@ -407,7 +415,7 @@ def run_now_job(job_id: str, progress: Progress) -> int | None:
                     result = {"usage": usage.to_dict(), "seconds": round(len(pcm) / 2 / rate, 2), "rate": rate}
                 else:
                     result = {"text": call_with_retry(plan.requests[i], usage, stop), "usage": usage.to_dict()}
-                result_path(job_dir, i).write_text(json.dumps(result, ensure_ascii=False))
+                write_result(job_dir, i, result)
             except BaseException:
                 with lock:
                     state["running"] -= 1
