@@ -4,10 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>読み上げテキストの生成手法 ― よみおこし</title>
-<link rel="icon" href="/favicon.ico" sizes="32x32" />
-<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-<link rel="manifest" href="/site.webmanifest" />
+<link rel="icon" href="favicon.ico" sizes="32x32" />
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="apple-touch-icon.png" />
+<link rel="manifest" href="site.webmanifest" />
 <meta name="theme-color" content="#1E4FC2" />
 <script>
   // アプリの画面で選んだ配色（明るい・暗い）に合わせる
@@ -474,8 +474,16 @@
 </main>
 
 <footer>
-  <p class="meta"><a href="/">よみおこしに戻る</a></p>
+  <p class="meta"><a href="/" id="back-link">よみおこしに戻る</a></p>
 </footer>
+<script>
+  // GitHub Pages で開いたときは、戻る先のアプリがないので、リポジトリへのリンクにする
+  if (location.hostname.endsWith(".github.io")) {
+    const back = document.getElementById("back-link");
+    back.href = "https://github.com/yuzu-kichi/yomiokoshi";
+    back.textContent = "GitHub のリポジトリへ";
+  }
+</script>
 </div>
 </body>
 </html>
