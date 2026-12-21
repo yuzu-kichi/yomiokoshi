@@ -1,9 +1,10 @@
-// ゆっくり変換（Batch API、料金は半分）の一覧。終わったものは「結果を開く」で開ける（「これまでの変換」にも入る）。
-// 取り消しは確かめてから行う（送ったあとに取り消しても、終わっていた分の料金はかかる）。
+// 進行中の変換の一覧（ほかのタブやページを閉じる前に始めた通常の変換と、ゆっくり変換）。
+// 終わったものは「結果を表示」で開ける（「変換履歴」にも入る）。
+// 取り消しは確かめてから行う。通常の変換は終わったページを保存し、ゆっくり変換は終わっていた分の料金がかかる。
 
 import { useEffect, useRef, useState } from "react";
 import type { Job, Progress } from "./api";
-import { formatDate } from "./format";
+import { costLabel, formatDate, formatJpy } from "./format";
 import { CheckIcon, WarningIcon } from "./icons";
 import ProgressView from "./ProgressView";
 
@@ -14,6 +15,10 @@ type Props = {
   jobs: Job[];
   finished: FinishedJob[];
   onCancel: (job: Job) => Promise<void>;
+  /** 止まった（承知した額を超えそうになった）・失敗した通常の変換を続ける */
+  onResume: (job: Job) => Promise<void>;
+  /** 止まった・失敗した通常の変換を、終わったページまでで保存する */
+  onFinish: (job: Job) => Promise<void>;
   onOpen: (item: FinishedJob) => void;
   onDismiss: (item: FinishedJob) => void;
   /** モデルの id から画面に出す名前（分からなければ「AI」） */
@@ -29,6 +34,20 @@ function statusText(job: Job, label: string) {
       const count = p?.total ? `（${p.done ?? 0} / ${p.total} ${p.unit}）` : "";
       return stage ? `準備中：${stage}${count}` : "準備中";
     }
+    case "running": {
+      const p = job.progress;
+      const count = job.total ? `（${job.done} / ${job.total} ${p?.unit || "ページ"}）` : "";
+      const spent = job.spent ? `・ここまで ${costLabel(job.spent)}` : "";
+      return `${job.kind === "speech" ? "音声ファイルの作成中" : "変換中"}${count}${spent}`;
+    }
+    case "paused": {
+      const unit = job.translate_lang || job.kind === "speech" ? "区切り" : job.progress?.unit || "ページ";
+      const spent = job.spent ? `・ここまで 約 ${formatJpy(job.spent.jpy)} 円` : "";
+      const rest = job.remaining_jpy !== null ? `・残り 約 ${formatJpy(job.remaining_jpy)} 円` : "";
+      return `停止中（${job.done} / ${job.total} ${unit}）${spent}${rest}`;
+    }
+    case "canceling":
+      return "取り消し中。頼んでいる途中のページが終わったら、そこまでを保存します";
     case "waiting":
       return job.total
         ? `${label} に送りました。順番を待っているか、処理しています（${job.done} / ${job.total} 終わりました）`
@@ -44,15 +63,24 @@ function statusText(job: Job, label: string) {
 
 /** 待っているものの進み具合を、進み具合の部品（ProgressView）の形にする */
 function jobProgress(job: Job, label: string): Progress | null {
-  if (job.status === "preparing") return job.progress;
+  if (job.status === "preparing" || job.status === "running") return job.progress;
   if (job.status === "waiting")
     return { stages: ["準備", `${label} による処理`, "保存"], current: 1, done: job.done, total: job.total || null, unit: "件" };
   if (job.status === "saving") return { stages: ["準備", `${label} による処理`, "保存"], current: 2, done: null, total: null, unit: "" };
   return null;
 }
 
-export default function JobsList({ jobs, finished, onCancel, onOpen, onDismiss, modelLabel }: Props) {
+export default function JobsList({ jobs, finished, onCancel, onResume, onFinish, onOpen, onDismiss, modelLabel }: Props) {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const act = async (job: Job, f: (job: Job) => Promise<void>) => {
+    setBusyId(job.id);
+    try {
+      await f(job);
+    } finally {
+      setBusyId(null);
+    }
+  };
   const confirmRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -63,14 +91,15 @@ export default function JobsList({ jobs, finished, onCancel, onOpen, onDismiss, 
   return (
     <section aria-labelledby="jobs-heading" className="card jobs-card">
       <h2 id="jobs-heading" tabIndex={-1}>
-        ゆっくり変換
+        進行中の変換
       </h2>
-      <p className="muted small">料金が半分。数分〜最長 24 時間かかり、ページを閉じても続きます。</p>
+      <p className="muted small">ページを閉じても、サーバーで続きます。</p>
       <details className="disclosure">
         <summary>くわしく</summary>
         <p>
           終わったとき、画面で何もしていなければ結果を開きます。別の結果を見ているときなどは、ページ上部とこの欄に「結果を表示」が出ます。結果は「変換履歴」にも入ります。
         </p>
+        <p>ゆっくり変換は料金が半分で、数分〜最長 24 時間かかります。</p>
       </details>
       <ul className="jobs-list">
         {finished.map((item) => (
@@ -100,7 +129,9 @@ export default function JobsList({ jobs, finished, onCancel, onOpen, onDismiss, 
           </li>
         ))}
         {jobs.map((job) => {
-          const active = job.status !== "error";
+          const active = job.status !== "error" && job.status !== "paused";
+          // 止まった・失敗した通常の変換は、続けるか、終わったページまでで保存するかを選べる
+          const stopped = job.mode === "now" && (job.status === "paused" || (job.status === "error" && job.done > 0));
           const statusId = `job-status-${job.id}`;
           return (
             <li key={job.id} className={`job-item ${job.status}`}>
@@ -119,22 +150,54 @@ export default function JobsList({ jobs, finished, onCancel, onOpen, onDismiss, 
                         <ProgressView
                           compact
                           progress={jobProgress(job, modelLabel(job.model))}
-                          waitingText={job.status === "preparing" ? "準備中" : `${modelLabel(job.model)} に送信済み`}
+                          waitingText={
+                            job.status === "preparing"
+                              ? "準備中"
+                              : job.mode === "now"
+                                ? "変換中"
+                                : `${modelLabel(job.model)} に送信済み`
+                          }
                         />
                       </div>
                       <p id={statusId} className="visually-hidden">
                         {statusText(job, modelLabel(job.model))}
                       </p>
-                      <p className="job-status muted">{formatDate(job.created_at)}に送信</p>
+                      <p className="job-status muted">
+                        {job.mode === "now" ? `${statusText(job, "")}・` : ""}
+                        {formatDate(job.created_at)}に{job.mode === "now" ? "開始" : "送信"}
+                      </p>
                     </>
                   ) : (
                     <p id={statusId} className="job-status">
                       {statusText(job, modelLabel(job.model))}
-                      <span className="muted">・{formatDate(job.created_at)}に送信</span>
+                      <span className="muted">
+                        ・{formatDate(job.created_at)}に{job.mode === "now" ? "開始" : "送信"}
+                      </span>
                     </p>
                   )}
                 </div>
-                {confirmingId === job.id ? (
+                {stopped ? (
+                  <div className="job-confirm" role="group" aria-label={`${job.source_name} の変換をどうするか`}>
+                    <button
+                      type="button"
+                      className="button primary small"
+                      aria-describedby={statusId}
+                      disabled={busyId === job.id}
+                      onClick={() => act(job, onResume)}
+                    >
+                      続ける
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      aria-describedby={statusId}
+                      disabled={busyId === job.id}
+                      onClick={() => act(job, onFinish)}
+                    >
+                      ここまでで終える
+                    </button>
+                  </div>
+                ) : job.status === "canceling" || job.status === "saving" ? null : confirmingId === job.id ? (
                   <div className="job-confirm" role="group" aria-label={`${job.source_name} の取り消しの確認`}>
                     <button
                       type="button"
@@ -145,7 +208,9 @@ export default function JobsList({ jobs, finished, onCancel, onOpen, onDismiss, 
                         setConfirmingId(null);
                       }}
                     >
-                      取り消し確定（終わっていた分の料金はかかります）
+                      {job.mode === "now"
+                        ? "取り消し確定（終わったページは保存します）"
+                        : "取り消し確定（終わっていた分の料金はかかります）"}
                     </button>
                     <button type="button" className="button secondary small" onClick={() => setConfirmingId(null)}>
                       戻る

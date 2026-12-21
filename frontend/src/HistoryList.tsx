@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { thumbnailUrl, type DocumentSummary } from "./api";
-import { formatDate, formatDuration, suffixOf, totalCostLabel } from "./format";
+import { billedCostLabel, formatDate, suffixOf } from "./format";
+import { SpeakerIcon } from "./icons";
 
 type Props = {
   documents: DocumentSummary[] | null; // null は読み込み中
@@ -57,12 +58,13 @@ export default function HistoryList({ documents, openId, busyId, onOpen, onDelet
               const isConfirming = d.id === confirmingId;
               const metaId = `history-meta-${d.id}`;
               const confirmId = `history-confirm-${d.id}`;
+              const tagsId = `history-tags-${d.id}`;
+              const hasTags = d.has_audio || d.translation_names.length > 0;
               const meta = [
                 formatDate(d.created_at),
                 d.pages ? `${d.pages}${d.page_unit}` : null,
                 d.version_count > 1 ? `第${d.current_version}版を使用（全${d.version_count}版）` : "第1版",
-                totalCostLabel(d),
-                d.conversion_seconds !== null ? `変換 ${formatDuration(d.conversion_seconds)}` : null,
+                billedCostLabel(d),
               ]
                 .filter(Boolean)
                 .join("・");
@@ -80,7 +82,7 @@ export default function HistoryList({ documents, openId, busyId, onOpen, onDelet
                       <button
                         type="button"
                         className="history-open"
-                        aria-describedby={metaId}
+                        aria-describedby={hasTags ? `${metaId} ${tagsId}` : metaId}
                         aria-current={isOpen ? "true" : undefined}
                         disabled={busyId !== null}
                         onClick={() => onOpen(d.id)}
@@ -92,6 +94,20 @@ export default function HistoryList({ documents, openId, busyId, onOpen, onDelet
                         {meta}
                         {isOpen && <span className="visually-hidden">・表示中</span>}
                       </p>
+                      {hasTags && (
+                        <p id={tagsId} className="history-tags">
+                          {d.has_audio && (
+                            <span className="history-tag">
+                              <SpeakerIcon />
+                              音声あり
+                              {d.translation_names.length > 0 && <span className="visually-hidden">。</span>}
+                            </span>
+                          )}
+                          {d.translation_names.length > 0 && (
+                            <span className="history-tag">翻訳：{d.translation_names.join("・")}</span>
+                          )}
+                        </p>
+                      )}
                     </div>
                     {!isConfirming && (
                       <button

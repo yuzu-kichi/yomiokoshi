@@ -8,6 +8,7 @@ dependencies = [
     "anthropic>=2.17.0",
     "beautifulsoup4>=4.15.0",
     "fastapi>=0.165.1",
+    "lameenc>=1.9.0",
     "ndlocr-lite>=2.0.0",
     "openpyxl>=3.1.5",
     "python-multipart>=0.0.34",

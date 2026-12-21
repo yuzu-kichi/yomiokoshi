@@ -159,8 +159,8 @@ def estimate(prep: Prepared, progress: Progress | None = None) -> dict:
         }
         low_factor, high_factor = LOW_FACTOR, HIGH_FACTOR
 
-    def cost_range(price: llm.Price) -> dict:
-        usd = cost_usd(**tokens, price=price)
+    def cost_range(model: llm.Model) -> dict:
+        usd = cost_usd(**tokens, price=model.price) + lang_detect_usd(model)
         low, high = usd * low_factor, usd * high_factor
         return {
             "usd_low": round(low, 4),
@@ -172,7 +172,17 @@ def estimate(prep: Prepared, progress: Progress | None = None) -> dict:
     # トークン数の見込みは Claude で測った値。ほかの会社のモデルは、同じ量として料金だけ替えた目安
     return {
         **info,
-        **cost_range(llm.default_model().price),
+        **cost_range(llm.default_model()),
         "usd_jpy_rate": USD_JPY,
-        "by_model": {m.id: cost_range(m.price) for m in llm.selectable_models()},
+        "by_model": {m.id: cost_range(m) for m in llm.selectable_models() + llm.dev_models()},
     }
+
+
+# 原文の言語の判定（変換のあとに 1 回、同じ会社の軽いモデルで）。冒頭 2,000 字と指示文、短い答え（考えた分を含む）
+LANG_DETECT_INPUT_TOKENS = 2600
+LANG_DETECT_OUTPUT_TOKENS = 200
+
+
+def lang_detect_usd(model: llm.Model) -> float:
+    light = llm.light_model(model.provider) or model
+    return cost_usd(LANG_DETECT_INPUT_TOKENS, LANG_DETECT_OUTPUT_TOKENS, price=light.price)

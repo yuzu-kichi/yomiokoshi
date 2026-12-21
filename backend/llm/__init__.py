@@ -9,11 +9,13 @@
 単独でも動かせる：python -m llm --help
 """
 
+import os
 
-from . import anthropic_api, gemini_api, keys, openai_api
-from .registry import Model, ModelsFileError, Price, default_model, find, models, price
+from . import anthropic_api, fake_api, gemini_api, keys, openai_api
+from .registry import Model, ModelsFileError, Price, default_model, find, light_model, models, price
 from .types import (
     USD_JPY,
+    BudgetError,
     CreditError,
     KeyRejectedError,
     LLMError,
@@ -28,6 +30,7 @@ from .types import (
 __all__ = [
     "USD_JPY",
     "BatchStatus",
+    "BudgetError",
     "CreditError",
     "KeyRejectedError",
     "LLMError",
@@ -45,10 +48,17 @@ __all__ = [
     "cancel_batch",
     "check_key",
     "default_model",
+    "dev_models",
     "find",
     "selectable_models",
+    "has_key",
+    "speak",
+    "speech_models",
+    "dev_speech_models",
     "key_statuses",
     "keys_editable",
+    "light_model",
+    "max_output_tokens",
     "models",
     "price",
     "save_key",
@@ -56,15 +66,35 @@ __all__ = [
 ]
 
 BatchStatus = anthropic_api.BatchStatus
-_PROVIDERS = {"anthropic": anthropic_api, "openai": openai_api, "gemini": gemini_api}
+_PROVIDERS = {"anthropic": anthropic_api, "openai": openai_api, "gemini": gemini_api, "fake": fake_api.PROVIDER}
 # API キーを確かめる会社と、画面に出す名前
 _KEY_CHECKERS = {"anthropic": anthropic_api, "openai": openai_api, "gemini": gemini_api}
 PROVIDER_LABELS = {"anthropic": "Anthropic", "openai": "OpenAI", "gemini": "Google"}
 
 
 def selectable_models() -> list[Model]:
-    """画面で選べるモデル（enabled で、hidden でないもの）。いちばん上が既定。"""
-    return [m for m in models() if m.enabled and not m.hidden]
+    """画面で選べるモデル（enabled で、hidden でないもの。偽の LLM は除く）。いちばん上が既定。"""
+    return [m for m in models() if m.enabled and not m.hidden and not m.dev and not m.speech]
+
+
+def dev_models() -> list[Model]:
+    """偽の LLM（開発用）。画面のアドレスに ?fake=1 を付けたときだけ選べる。"""
+    return [m for m in models() if m.enabled and not m.hidden and m.dev and not m.speech]
+
+
+def speech_models() -> list[Model]:
+    """音声ファイルを作るモデル（speech: true で enabled のもの。偽の LLM は除く）。いちばん上を使う。"""
+    return [m for m in models() if m.enabled and m.speech and not m.dev]
+
+
+def dev_speech_models() -> list[Model]:
+    """偽の LLM の、音声ファイルを作るモデル（?fake=1 のときに使う）。"""
+    return [m for m in models() if m.enabled and m.speech and m.dev]
+
+
+def has_key(provider: str) -> bool:
+    """その会社の API キーが入っているか（確かめはしない）。偽の LLM は、いつも真。"""
+    return provider not in keys.KEY_VARS or bool(os.environ.get(keys.KEY_VARS[provider]))
 
 
 def _model(model_id: str | None) -> Model:
@@ -96,7 +126,32 @@ def call(
     model を省くと usage.model で呼ぶ。
     """
     m = _model(model or usage.model)
+    if usage.limit_usd is not None and usage.usd >= usage.limit_usd:
+        raise BudgetError(f"承知した料金の上限（約 {usage.limit_usd * USD_JPY:.0f} 円）に達したので止めました。")
     return _provider(m).call(m.id, system, content, name, usage, output_format)
+
+
+def speak(text: str, name: str, usage: Usage) -> tuple[bytes, int]:
+    """読み上げテキストを usage.model（speech: true のモデル）で声にする。返すのは PCM（16 ビット・モノラル）と標本化周波数。
+
+    使用量は usage に足す。
+    """
+    m = _model(usage.model)
+    if not m.speech:
+        raise LLMError(f"{m.label} では音声を作れません。")
+    if usage.limit_usd is not None and usage.usd >= usage.limit_usd:
+        raise BudgetError(f"承知した料金の上限（約 {usage.limit_usd * USD_JPY:.0f} 円）に達したので止めました。")
+    return _provider(m).speak(m.id, text, name, usage)
+
+
+def max_output_tokens(provider: str) -> int:
+    """1 回の呼び出しで、その会社のモデルが書ける出力トークン数の上限（料金のいちばん高い場合の見積もりに使う）。"""
+    return {
+        "anthropic": anthropic_api.MAX_TOKENS,
+        "openai": openai_api.MAX_OUTPUT_TOKENS,
+        "gemini": gemini_api.MAX_OUTPUT_TOKENS,
+        "fake": fake_api.MAX_OUTPUT_TOKENS,
+    }[provider]
 
 
 def check_key(provider: str = "anthropic") -> str:

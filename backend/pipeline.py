@@ -73,6 +73,14 @@ OUTPUT_RULES = """\
 - 出力は再構成したテキストだけ。前置きや説明は書かない。
 """
 
+# 日本語以外の文書のとき。翻訳はせず、表の一言・図の説明もその言語で書かせる
+LANGUAGE_RULES = """\
+言語について:
+- 元の文書と同じ言語で書く（翻訳しない）。
+- 日本語以外の文書では、表の一言・図の説明・紙面のページ番号の行も、その言語で書く
+  （例：英語なら「Table about 〜. 3 rows.」「[Figure: 〜]」「Printed page number: 38」）。
+"""
+
 VISUAL_SYSTEM_PROMPT = f"""\
 あなたは視覚障害者のための情報保障を担当しています。
 印刷物・スライド・文書のページ画像と、そのページから読み取った文字情報を受け取り、
@@ -97,6 +105,7 @@ VISUAL_SYSTEM_PROMPT = f"""\
   本文中ではページ番号を繰り返さない。印刷されていなければこの行は書かない
   （「印刷はありません」のようにも書かない）。
 
+{LANGUAGE_RULES}
 {OUTPUT_RULES}"""
 
 EXCEL_SYSTEM_PROMPT = f"""\
@@ -110,6 +119,7 @@ Excel のシートの中身（セル番地と値の一覧、結合セルの情�
 - 内容が「（続き）」の場合は、前の部分の続きとして見出しや表の説明を繰り返さず、
   行の文章だけを続ける。
 
+{LANGUAGE_RULES}
 {OUTPUT_RULES}"""
 
 HTML_SYSTEM_PROMPT = f"""\
@@ -123,6 +133,7 @@ Web ページの HTML（スクリプトやスタイルは除去済み）を受�
 - リンクは文中の言葉として残し、URL は書かない。
 - 内容が「（続き）」の場合は、前の部分の続きとして書く。
 
+{LANGUAGE_RULES}
 {OUTPUT_RULES}"""
 
 
@@ -189,7 +200,7 @@ class Progress:
 STAGE_OFFICE = "Word・PowerPoint の PDF 化"
 STAGE_RENDER = "ページの画像化"
 STAGE_OCR = "文字の読み取り（OCR）"
-STAGE_CLAUDE = "AI による読み上げ用の書き直し"  # モデルは Claude とは限らない
+STAGE_CLAUDE = "AI による読み上げテキストの作成"  # モデルは Claude とは限らない
 STAGE_EXTRACT = "内容の取り出し"
 STAGE_SAVE = "保存"
 
@@ -545,7 +556,8 @@ class Plan:
     previews: list[bytes] = field(default_factory=list)  # 元のページの縮小画像（requests と同じ順）
 
 
-def plan_visual(prep: Prepared, progress: Progress) -> Plan:
+def plan_visual(prep: Prepared, progress: Progress, ocr: bool = True) -> Plan:
+    """ocr が偽なら OCR をせず、どのページも読み取った行なしとする（偽の LLM で試すとき）。"""
     suffix = prep.suffix
     progress.plan(
         ([STAGE_OFFICE] if suffix in OFFICE_SUFFIXES else []) + [STAGE_RENDER, STAGE_OCR, STAGE_CLAUDE, STAGE_SAVE]
@@ -581,14 +593,18 @@ def plan_visual(prep: Prepared, progress: Progress) -> Plan:
                 )
 
     progress.start(STAGE_OCR, len(pages), "ページ")
-    ocr = prep.ocr([p.path for p in pages], progress)
+    if ocr:
+        ocr_lines = prep.ocr([p.path for p in pages], progress)
+    else:
+        ocr_lines = {p.path.name: [] for p in pages}
+        progress.set_done(len(pages))
 
     requests = []
     for page in pages:
         data, scale = encode_image(page.path)
         text = (
             f"OCR 結果（座標は元画像の px。添付画像は元画像を {scale:.3f} 倍に縮小したもの）:\n"
-            f"[行番号] (左,上)-(右,下) 向き テキスト\n{format_ocr_lines(ocr[page.path.name])}"
+            f"[行番号] (左,上)-(右,下) 向き テキスト\n{format_ocr_lines(ocr_lines[page.path.name])}"
         )
         if page.embedded_text:
             text += f"\n\n埋め込みテキスト:\n{page.embedded_text}"
@@ -740,8 +756,8 @@ def assemble_html(plan: Plan, texts: list[str]) -> list[Section]:
     return [Section("", "\n\n".join(texts))]
 
 
-def make_plan(prep: Prepared, progress: Progress | None = None) -> Plan:
-    """Claude に頼む前までの準備をする。"""
+def make_plan(prep: Prepared, progress: Progress | None = None, model: str | None = None) -> Plan:
+    """Claude に頼む前までの準備をする。model は頼むモデル（偽の LLM なら、設定しだいで OCR を飛ばす）。"""
     progress = progress or Progress()
     if prep.suffix not in SUPPORTED_SUFFIXES:
         raise ValueError(f"対応していない形式です: {prep.suffix}")
@@ -749,7 +765,8 @@ def make_plan(prep: Prepared, progress: Progress | None = None) -> Plan:
         return plan_excel(prep.input, progress)
     if prep.suffix in HTML_SUFFIXES:
         return plan_html(prep.input, progress)
-    return plan_visual(prep, progress)
+    found = llm.find(model) if model else None
+    return plan_visual(prep, progress, ocr=not (found and found.dev and not found.fake.ocr))
 
 
 def assemble(plan: Plan, texts: list[str]) -> list[Section]:
@@ -768,7 +785,7 @@ def convert(
     Claude の使用量と料金は usage に足される。サムネイル・見積もりで作った準備（prep）があれば使う。
     """
     progress = progress or Progress()
-    plan = make_plan(prep or Prepared.from_path(path), progress)
+    plan = make_plan(prep or Prepared.from_path(path), progress, usage.model)
     progress.start(STAGE_CLAUDE, len(plan.requests), "ページ" if plan.kind == "visual" else "区切り")
     texts = run_parallel(lambda r: llm.call(r.system, r.content, r.name, usage), plan.requests, progress)
     return assemble(plan, texts)

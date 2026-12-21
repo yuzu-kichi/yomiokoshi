@@ -3,6 +3,8 @@
 import { describe, expect, it } from "vitest";
 import {
   applyReadingStyle,
+  formsOf,
+  registerLanguage,
   formatDuration,
   formatSize,
   pageBlocks,
@@ -163,5 +165,88 @@ describe("小さな整形", () => {
     expect(short).toContain("…");
     expect(short.endsWith(".txt")).toBe(true);
     expect(truncateMiddle("短い.txt", 15)).toBe("短い.txt");
+  });
+});
+
+describe("翻訳の版", () => {
+  const EN = "Slide 1 of 2\n\n[Figure: A cat. It sleeps.]\n\n\nSlide 2 of 2\n\nBody two\n";
+  const ZH = "第1页（共2页）\n\n［图：猫。它在睡觉。］\n\n\n第2页（共2页）\n\n正文\n";
+  const EASY = "1枚目（全部で2枚）\n\n［図：ねこ］\n\n\n2枚目（全部で2枚）\n\n本文\n";
+
+  it("英語：ことばで示す", () => {
+    expect(applyReadingStyle(EN, "words", "en")).toBe(
+      "Slide 1 of 2.\nFigure description: A cat. It sleeps. End of figure description.\n\nSlide 2.\nBody two",
+    );
+  });
+
+  it("英語：記号で囲む", () => {
+    expect(applyReadingStyle(EN, "symbols", "en")).toBe(
+      "Slide 1 of 2\n[Figure: A cat. It sleeps.]\n\nSlide 2\nBody two",
+    );
+  });
+
+  it("中国語：ことばで示す", () => {
+    expect(applyReadingStyle(ZH, "words", "zh-Hans")).toBe(
+      "第1页，共2页。\n图的说明：猫。它在睡觉。图的说明结束。\n\n第2页。\n正文",
+    );
+  });
+
+  it("やさしい日本語：ことばで示す", () => {
+    expect(applyReadingStyle(EASY, "words", "ja-easy")).toBe("1枚目、全部で2枚。\n図の説明：ねこ。\n\n2枚目。\n本文");
+  });
+
+  it("翻訳の区切りの行でページに分ける", () => {
+    for (const style of ["words", "symbols"] as const) {
+      for (const [text, lang] of [
+        [EN, "en"],
+        [ZH, "zh-Hans"],
+        [EASY, "ja-easy"],
+      ] as const) {
+        const pages = pageBlocks(textSegments(applyReadingStyle(text, style, lang), lang)).map((b) => b.page);
+        expect(pages).toEqual([1, 2]);
+      }
+    }
+  });
+
+  it("翻訳の版から 1 ページ分を取り出す", () => {
+    expect(rawPageBody(EN, 2, "en")).toBe("Body two");
+    expect(rawPageBody(ZH, 2, "zh-Hans")).toBe("正文");
+    expect(rawPageBody(EASY, 1, "ja-easy")).toBe("［図：ねこ］");
+  });
+
+  it("原文の形は翻訳の版の区切りと取り違えない", () => {
+    expect(pageBlocks(textSegments(applyReadingStyle(EN, "words", ""), "")).map((b) => b.page)).toEqual([0]);
+  });
+});
+
+describe("原文の区切りの形", () => {
+  it("本文から見分ける", () => {
+    expect(formsOf("Slide 1 of 2\n\nBody\n")).toBe("en");
+    expect(formsOf("第1页（共2页）\n\n正文\n")).toBe("zh-Hans");
+    expect(formsOf("1ページ目（全2ページ）\n\n本文\n")).toBe("");
+    expect(formsOf("区切りのない本文")).toBe("");
+  });
+});
+
+describe("名前で指定した言語", () => {
+  registerLanguage({
+    code: "th",
+    label: "タイ語",
+    page: "หน้า {n} จาก {total}",
+    slide: "สไลด์ {n} จาก {total}",
+    figure: "ภาพ",
+  });
+  const text = "สไลด์ 1 จาก 2\n\nก\n\n[ภาพ: แมว]\n\n\nสไลด์ 2 จาก 2\n\nข\n";
+
+  it("いつも記号で囲む形で出す（区切りの行は全体の数を付けたまま）", () => {
+    expect(applyReadingStyle(text, "words", "th")).toBe(
+      "สไลด์ 1 จาก 2\nก\n[ภาพ: แมว]\n\nสไลด์ 2 จาก 2\nข",
+    );
+  });
+
+  it("区切りの行で分け、ページの中身を取り出せる", () => {
+    const shown = applyReadingStyle(text, "symbols", "th");
+    expect(textSegments(shown, "th").filter((s) => s.page !== null).map((s) => s.page)).toEqual([1, 2]);
+    expect(rawPageBody(text, 2, "th")).toBe("ข");
   });
 });

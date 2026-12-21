@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -30,6 +31,17 @@ MODELS_YAML = Path(_TMP.name) / "models.yaml"
 MODELS_YAML.write_text(
     """
 models:
+  # 偽の LLM（開発用）は、いちばん上にあっても既定のモデルにならない
+  - id: fake-a
+    provider: fake
+    label: 偽の LLM
+    usd_per_1m_tokens: {input: 2.0, output: 10.0}
+    fake: {delay: 0}
+  - id: fake-costly
+    provider: fake
+    label: 偽の LLM（高くつく）
+    usd_per_1m_tokens: {input: 2.0, output: 10.0}
+    fake: {delay: 0, costly_from: 1, costly_scale: 10}
   - id: model-a
     provider: anthropic
     label: モデル A
@@ -53,6 +65,18 @@ models:
     label: 料金だけのモデル
     hidden: true
     usd_per_1m_tokens: {input: 1.0, output: 1.0}
+  - id: model-light
+    provider: anthropic
+    label: 軽いモデル
+    hidden: true
+    light: true
+    usd_per_1m_tokens: {input: 0.5, output: 1.0}
+  # 音声ファイルを作るモデル（テストでは FAKE が答える）。選択肢には出ない
+  - id: speech-a
+    provider: gemini
+    label: 声 A
+    speech: true
+    usd_per_1m_tokens: {input: 0.5, output: 9.0}
 """,
     encoding="utf-8",
 )
@@ -63,13 +87,16 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import api  # noqa: E402
 import jobs  # noqa: E402
+import store  # noqa: E402
 import llm  # noqa: E402
 from tests.fake_llm import INPUT_TOKENS, OUTPUT_TOKENS, FakeProvider  # noqa: E402
 
 FAKE = FakeProvider()
 llm._PROVIDERS["anthropic"] = FAKE
+llm._PROVIDERS["gemini"] = FAKE  # 音声のモデル（speech-a）
 llm._KEY_CHECKERS = {"anthropic": FAKE, "openai": FAKE, "gemini": FAKE}
 api.POLL_SECONDS = 3600  # ゆっくり変換の確認は、テストの中で直接呼ぶ
+jobs.RETRY_WAITS = ()  # 失敗したページのやり直しは、それを確かめるテストでだけ待つ
 
 HTML = "<html><head><title>テスト</title></head><body><h1>見出し</h1><p>本文です。</p></body></html>".encode()
 
@@ -88,11 +115,11 @@ def make_png() -> bytes:
     return buf.getvalue()
 
 
-def make_pptx() -> bytes:
+def make_pptx(slides: int = 2) -> bytes:
     from pptx import Presentation
 
     prs = Presentation()
-    for title in ("1 枚目の題", "2 枚目の題"):
+    for title in (f"{i + 1} 枚目の題" for i in range(slides)):
         slide = prs.slides.add_slide(prs.slide_layouts[1])
         slide.shapes.title.text = title
         slide.placeholders[1].text = "本文の行"
@@ -130,6 +157,31 @@ class ApiTest(unittest.TestCase):
         c = self.client.get("/api/config").json()
         self.assertEqual([m["id"] for m in c["models"]], ["model-a", "model-b", "model-nobatch"])
         self.assertEqual([m["batch"] for m in c["models"]], [True, True, False])
+
+    def test_fake_models_are_offered_separately(self):
+        c = self.client.get("/api/config").json()
+        self.assertEqual([m["id"] for m in c["dev_models"]], ["fake-a", "fake-costly"])
+        self.assertEqual(llm.default_model().id, "model-a")
+        self.assertNotIn("fake-a", [k["provider"] for k in self.client.get("/api/keys").json()])
+
+    def test_fake_model_converts_without_ocr_or_charge(self):
+        with mock.patch("pipeline.run_ocr", side_effect=AssertionError("OCR を呼んだ")):
+            body = self.convert_ok(name="page.png", data=make_png(), model="fake-a")
+        self.assertIn("【fake-a】", body["document"]["text"])
+        self.assertEqual(FAKE.calls, [])  # 本物の会社の代わり（テスト用）には頼んでいない
+        self.assertGreater(body["cost"]["usd"], 0)  # 料金の表示は、頼みごとの大きさから出す
+        costly = self.convert_ok(name="page.png", data=make_png(), model="fake-costly", allow_duplicate="true")
+        self.assertAlmostEqual(costly["cost"]["usd"], body["cost"]["usd"] * 10, delta=body["cost"]["usd"] * 0.1)
+
+    def test_fake_settings_are_checked(self):
+        bad = Path(_TMP.name) / "bad-models.yaml"
+        bad.write_text(
+            "models:\n  - {id: m, provider: anthropic, label: M, usd_per_1m_tokens: {input: 1, output: 1}}\n"
+            "  - {id: f, provider: fake, label: F, usd_per_1m_tokens: {input: 1, output: 1}, fake: {speed: 1}}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(llm.ModelsFileError):
+            llm.registry.load(bad)
 
     def test_keys(self):
         keys = {k["provider"]: k for k in self.client.get("/api/keys").json()}
@@ -226,11 +278,16 @@ class ApiTest(unittest.TestCase):
         r = self.client.post("/api/estimate", files={"file": ("doc.html", HTML)})
         self.assertEqual(r.status_code, 200, r.text)
         e = r.json()
-        self.assertEqual(set(e["by_model"]), {"model-a", "model-b", "model-nobatch"})
+        self.assertEqual(set(e["by_model"]), {"model-a", "model-b", "model-nobatch", "fake-a", "fake-costly"})
         self.assertEqual(e["jpy_low"], e["by_model"]["model-a"]["jpy_low"])
-        # モデル B は入力も出力も A の 2 倍の料金
-        self.assertAlmostEqual(e["by_model"]["model-b"]["usd_high"], e["by_model"]["model-a"]["usd_high"] * 2, places=3)
+        # モデル B は入力も出力も A の 2 倍の料金。原文の言語の判定（同じ会社の軽いモデル）は、どちらも同じ額
+        import estimate
+
+        detect = estimate.lang_detect_usd(llm.find("model-a")) * 1.5  # HTML の幅の上の倍率
+        a, b = (e["by_model"][m]["usd_high"] - detect for m in ("model-a", "model-b"))
+        self.assertAlmostEqual(b, a * 2, places=3)
         self.assertEqual(FAKE.calls, [])
+        self.assertEqual(FAKE.lang_calls, [])
 
     # ---- すぐ返事を待つ変換
 
@@ -408,6 +465,615 @@ class ApiTest(unittest.TestCase):
         self.assertNotIn("一回目", after["text"])
         self.assertEqual(after["versions"][-1]["parent_number"], 1)
 
+    # ---- 原文の言語
+
+    def test_language_is_detected_with_the_light_model(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        self.assertEqual([c["model"] for c in FAKE.lang_calls], ["model-light"])
+        self.assertEqual((doc["source_lang"], doc["source_lang_detected"]), ("ja", True))
+        self.assertEqual(doc["lang_cost"]["model"], "model-light")
+        self.assertAlmostEqual(doc["total_usd"], usd(2.0, 10.0) * 2 + usd(0.5, 1.0))
+        # 判定に渡すのは本文だけ（区切りの行は除く）
+        self.assertNotIn("1枚目（全2枚）", FAKE.lang_calls[0]["content"][0]["text"])
+
+    def test_english_documents_get_english_position_lines(self):
+        FAKE.lang = "en"
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        self.assertEqual(doc["source_lang"], "en")
+        self.assertTrue(doc["text"].startswith("Slide 1 of 2\n\n"), doc["text"])
+        # 英語の原文から日本語へ。区切りの行は日本語の形になる
+        r = self.translate(doc["id"], lang="ja")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("2枚目（全2枚）", r.json()["document"]["translations"][0]["text"])
+        # 英語の区切りの行のまま、ページごとに手で直せる
+        r = self.edit_page(doc["id"], 2, "edited")
+        self.assertIn("Slide 2 of 2\n\nedited", r.json()["text"])
+
+    def test_failed_detection_still_saves_and_guesses(self):
+        FAKE.lang_fail = llm.UnavailableError("混み合っています")
+        doc = self.convert_ok()["document"]
+        self.assertEqual((doc["source_lang"], doc["source_lang_detected"], doc["lang_cost"]), ("ja", False, None))
+
+    def test_source_language_can_be_corrected(self):
+        doc = self.convert_ok()["document"]
+        r = self.client.put(f"/api/documents/{doc['id']}/source-lang", json={"lang": "ko"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["source_lang"], r.json()["source_lang_detected"]), ("ko", True))
+        self.assertEqual(r.json()["text"], doc["text"])
+        bad = self.client.put(f"/api/documents/{doc['id']}/source-lang", json={"lang": "xx"})
+        self.assertEqual(bad.status_code, 422)
+
+    # ---- 翻訳
+
+    def translate(self, doc_id: int, **body):
+        return self.client.post(f"/api/documents/{doc_id}/translate", json=body)
+
+    # ---- 通常の変換の仕事（サーバーが裏で進める・取り消し・やり直し・続きから）
+
+    def start(self, job_id: str, name="slides.pptx", data=None, **form) -> dict:
+        r = self.client.post(
+            "/api/convert/start", files={"file": (name, data or make_pptx())}, data={"job_id": job_id, **form}
+        )
+        self.assertEqual(r.status_code, 202, r.text)
+        return r.json()
+
+    def wait_job(self, job_id: str, until=("done", "error")) -> dict | None:
+        """仕事が until のどれかになる（または消える）まで待つ。"""
+        for _ in range(1200):
+            r = self.client.get(f"/api/jobs/{job_id}")
+            if r.status_code == 404:
+                return None
+            status = r.json()["status"]
+            if status in until and (status not in ("done", "error") or job_id not in api.PROGRESS):
+                return r.json()
+            time.sleep(0.05)
+        self.fail(f"{job_id} が終わりません")
+
+    def test_conversion_runs_as_a_job(self):
+        job = self.start("job-now")
+        self.assertEqual(job["mode"], "now")
+        done = self.wait_job("job-now")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual((done["total"], done["done"]), (2, 2))
+        doc = self.client.get(f"/api/documents/{done['document_id']}").json()
+        self.assertIn("1枚目（全2枚）", doc["text"])
+        self.assertEqual(doc["conversion_cost"]["requests"], 2)
+        # 終わったものは一覧（待っているもの）には出ず、作業の場所も残らない
+        self.assertNotIn("job-now", [j["id"] for j in self.client.get("/api/jobs").json()])
+        self.assertFalse(store.job_dir("job-now").exists())
+
+    def test_cancel_keeps_the_finished_pages(self):
+        gate = threading.Event()
+        real_call = FAKE.call
+
+        def slow(*args, **kw):
+            gate.wait(5)
+            return real_call(*args, **kw)
+
+        with mock.patch.object(FAKE, "call", side_effect=slow), mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            self.start("job-cancel")
+            self.wait_job("job-cancel", until=("running",))
+            self.assertEqual(self.client.delete("/api/jobs/job-cancel").status_code, 204)
+            self.assertEqual(self.client.get("/api/jobs/job-cancel").json()["status"], "canceling")
+            gate.set()  # 頼んでいる途中の 1 枚目は終わるのを待つ。2 枚目は頼まない
+            done = self.wait_job("job-cancel")
+        doc = self.client.get(f"/api/documents/{done['document_id']}").json()
+        self.assertIn("page_0001.png を読み上げ用にしました", doc["text"])
+        self.assertIn(jobs.NOT_CONVERTED, doc["text"])
+        self.assertEqual(doc["conversion_cost"]["requests"], 1)
+
+    def test_cancel_before_any_page_leaves_nothing(self):
+        gate = threading.Event()
+        real_plan = jobs.make_plan
+        with mock.patch.object(jobs, "make_plan", side_effect=lambda *a: gate.wait(5) and real_plan(*a)):
+            self.start("job-cancel-early")
+            self.client.delete("/api/jobs/job-cancel-early")
+            gate.set()
+            self.assertIsNone(self.wait_job("job-cancel-early"))
+        self.assertEqual(FAKE.calls, [])
+
+    def test_passing_failures_are_retried(self):
+        FAKE.fail = llm.UnavailableError("混み合っています")
+        with mock.patch.object(jobs, "RETRY_WAITS", (0, 0)):
+            body = self.convert_ok(name="page.png", data=make_png())
+        self.assertNotIn(jobs.NOT_CONVERTED, body["document"]["text"])
+        self.assertEqual(len(FAKE.calls), 1)  # 失敗した 1 回は数えない
+
+    def test_failed_job_resumes_from_the_saved_pages(self):
+        real_call = FAKE.call
+
+        def fail_second(model, system, content, name, usage, output_format):
+            if name == "page_0002.png":
+                raise llm.KeyRejectedError("キーが通りません")
+            return real_call(model, system, content, name, usage, output_format)
+
+        with mock.patch.object(FAKE, "call", side_effect=fail_second), mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            self.start("job-resume")
+            failed = self.wait_job("job-resume")
+        self.assertEqual(failed["status"], "error")
+        self.assertEqual(failed["error"], "キーが通りません")
+        self.assertEqual(failed["done"], 1)
+        self.assertIn("job-resume", [j["id"] for j in self.client.get("/api/jobs").json()])
+        # 続きから進めると（サーバーの再起動と同じ）、終わっていない 2 枚目だけを頼む
+        FAKE.reset()
+        api.launch_now_job("job-resume")
+        done = self.wait_job("job-resume")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual([c["name"] for c in FAKE.calls], ["page_0002.png"])
+        doc = self.client.get(f"/api/documents/{done['document_id']}").json()
+        self.assertEqual(doc["conversion_cost"]["requests"], 2)
+
+    # ---- 承知した額での一時停止・続ける・ここまでで終える・残りのページの変換
+
+    def test_pauses_at_the_approved_amount_and_continues(self):
+        # 承知した額は 1 枚分の半分。1 枚目は頼み（まだ 0 円）、使った額が達したので 2 枚目は頼まずに止まる
+        half = usd(2.0, 10.0) * 0.5 * llm.USD_JPY
+        with mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            self.start("job-pause", limit_jpy=str(half))
+            paused = self.wait_job("job-pause", until=("paused", "done", "error"))
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["done"], 1)
+        self.assertEqual(len(FAKE.calls), 1)
+        self.assertAlmostEqual(paused["limit_jpy"], round(half, 1))
+        self.assertGreater(paused["remaining_jpy"], 0)
+        self.assertIn("job-pause", [j["id"] for j in self.client.get("/api/jobs").json()])
+
+    def test_stops_before_going_over_the_approved_amount(self):
+        # 承知した額は 6.5 枚分。同時に 4 枚頼んでいても、頼んでいる途中の分を見込んで、超える前に止める
+        one = usd(2.0, 10.0)
+        self.start("job-ahead", data=make_pptx(10), limit_jpy=str(one * 6.5 * llm.USD_JPY))
+        paused = self.wait_job("job-ahead", until=("paused", "done", "error"))
+        self.assertEqual(paused["status"], "paused")
+        self.assertLessEqual(paused["spent"]["usd"], one * 6.5)
+        self.assertGreaterEqual(paused["done"], 4)
+
+    def test_continue_after_pause_converts_the_rest(self):
+        one = usd(2.0, 10.0)
+        with mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            self.start("job-go", name="page.png", data=make_png(), limit_jpy="0")
+            paused = self.wait_job("job-go", until=("paused", "done", "error"))
+            self.assertEqual((paused["status"], paused["done"]), ("paused", 0))
+            r = self.client.post("/api/jobs/job-go/resume", json={"extra_jpy": one * 2 * llm.USD_JPY})
+            self.assertEqual(r.status_code, 200, r.text)
+            done = self.wait_job("job-go")
+        self.assertEqual(done["status"], "done")
+        doc = self.client.get(f"/api/documents/{done['document_id']}").json()
+        self.assertNotIn(jobs.NOT_CONVERTED, doc["text"])
+        self.assertEqual(doc["rests"], [])
+
+    def test_finish_here_then_convert_the_rest_as_a_new_version(self):
+        with mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            # 承知した額をとても小さくして、1 枚目のあとで止める
+            self.start("job-rest", limit_jpy="0.000001")
+            self.wait_job("job-rest", until=("paused",))
+            r = self.client.post("/api/jobs/job-rest/finish")
+            self.assertEqual(r.status_code, 200, r.text)
+            doc = self.client.get(f"/api/documents/{r.json()['document_id']}").json()
+            self.assertEqual(doc["text"].count(jobs.NOT_CONVERTED), 1)
+            self.assertEqual(doc["rests"][0]["remaining"], 1)
+            self.assertEqual(doc["rests"][0]["status"], "done")
+            self.assertGreater(doc["rests"][0]["remaining_jpy"], 0)
+            # 一覧（進行中）には出ない
+            self.assertNotIn("job-rest", [j["id"] for j in self.client.get("/api/jobs").json()])
+            FAKE.reset()
+            self.assertEqual(self.client.post("/api/jobs/job-rest/resume", json={"extra_jpy": None}).status_code, 200)
+            self.wait_job("job-rest", until=("done",))
+        self.assertEqual([c["name"] for c in FAKE.calls], ["page_0002.png"])
+        doc = self.client.get(f"/api/documents/{doc['id']}").json()
+        self.assertNotIn(jobs.NOT_CONVERTED, doc["text"])
+        self.assertIn("page_0002.png を読み上げ用にしました", doc["text"])
+        self.assertEqual(doc["current_version"], 2)
+        rest = [v for v in doc["versions"] if v["origin"] == "rest"]
+        self.assertEqual(len(rest), 1)
+        self.assertEqual(rest[0]["parent_number"], 1)
+        self.assertEqual([c["kind"] for c in doc["extra_costs"]], ["convert_rest"])
+        self.assertEqual(doc["rests"], [])
+        self.assertFalse(store.job_dir("job-rest").exists())
+
+    def test_jobs_that_cannot_continue_are_refused(self):
+        body = self.convert_ok(name="page.png", data=make_png(), job_id="job-whole")
+        self.assertEqual(body["document"]["rests"], [])
+        self.assertEqual(self.client.post("/api/jobs/job-whole/resume", json={}).status_code, 409)
+        self.assertEqual(self.client.post("/api/jobs/job-whole/finish").status_code, 409)
+        self.assertEqual(self.client.post("/api/jobs/nothing/resume", json={}).status_code, 404)
+
+    def test_deleting_a_partial_document_removes_its_job(self):
+        with mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            self.start("job-gone", limit_jpy="0.000001")
+            self.wait_job("job-gone", until=("paused",))
+            doc_id = self.client.post("/api/jobs/job-gone/finish").json()["document_id"]
+        self.client.delete(f"/api/documents/{doc_id}")
+        self.assertIsNone(store.get_job("job-gone"))
+        self.assertFalse(store.job_dir("job-gone").exists())
+
+    # ---- 翻訳の仕事
+
+    def start_translation(self, doc_id: int, job_id: str, **body) -> dict:
+        r = self.client.post(f"/api/documents/{doc_id}/translate/start", json={"lang": "en", "job_id": job_id, **body})
+        self.assertEqual(r.status_code, 202, r.text)
+        return r.json()
+
+    def test_translation_runs_as_a_job(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx(3))["document"]
+        FAKE.reset()
+        job = self.start_translation(doc["id"], "tr-1")
+        self.assertEqual((job["translate_lang"], job["document_id"]), ("en", doc["id"]))
+        done = self.wait_job("tr-1")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(len(FAKE.calls), 3)
+        doc = self.client.get(f"/api/documents/{doc['id']}").json()
+        en = next(t for t in doc["translations"] if t["lang"] == "en")
+        self.assertIn("Slide 2 of 3", en["text"])
+        self.assertNotIn(jobs.NOT_TRANSLATED, en["text"])
+        self.assertEqual(doc["rests"], [])
+        self.assertGreater(doc["translation_usd"], 0)
+        self.assertFalse(store.job_dir("tr-1").exists())
+
+    def test_translation_pauses_and_translates_the_rest_later(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx(3))["document"]
+        with mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            self.start_translation(doc["id"], "tr-rest", limit_jpy=0.000001)
+            paused = self.wait_job("tr-rest", until=("paused", "done", "error"))
+            self.assertEqual((paused["status"], paused["done"]), ("paused", 1))
+            r = self.client.post("/api/jobs/tr-rest/finish")
+            self.assertEqual(r.status_code, 200, r.text)
+            doc = self.client.get(f"/api/documents/{doc['id']}").json()
+            en = next(t for t in doc["translations"] if t["lang"] == "en")
+            self.assertEqual(en["text"].count(jobs.NOT_TRANSLATED), 2)
+            self.assertEqual([(x["lang"], x["remaining"]) for x in doc["rests"]], [("en", 2)])
+            first_usd = doc["translation_usd"]
+            FAKE.reset()
+            self.assertEqual(self.client.post("/api/jobs/tr-rest/resume", json={"extra_jpy": None}).status_code, 200)
+            self.wait_job("tr-rest", until=("done",))
+        self.assertEqual(len(FAKE.calls), 2)
+        doc = self.client.get(f"/api/documents/{doc['id']}").json()
+        en = next(t for t in doc["translations"] if t["lang"] == "en")
+        self.assertNotIn(jobs.NOT_TRANSLATED, en["text"])
+        self.assertEqual(en["current_version"], 2)
+        rest = [v for v in doc["versions"] if v["lang"] == "en" and v["origin"] == "rest"]
+        self.assertEqual(len(rest), 1)
+        self.assertGreater(rest[0]["cost"]["usd"], 0)
+        self.assertGreater(doc["translation_usd"], first_usd)
+        self.assertEqual(doc["rests"], [])
+        # 原文には触れない
+        self.assertEqual(doc["current_version"], 1)
+
+    def test_canceling_a_translation_keeps_the_finished_parts(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx(3))["document"]
+        gate = threading.Event()
+        original = FAKE.call
+
+        def slow(*args, **kwargs):
+            gate.wait(5)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(jobs, "PARALLEL_REQUESTS", 1), mock.patch.object(FAKE, "call", slow):
+            self.start_translation(doc["id"], "tr-cancel")
+            self.wait_job("tr-cancel", until=("running",))
+            self.client.delete("/api/jobs/tr-cancel")
+            gate.set()
+            self.wait_job("tr-cancel", until=("done",))
+        doc = self.client.get(f"/api/documents/{doc['id']}").json()
+        en = next(t for t in doc["translations"] if t["lang"] == "en")
+        self.assertEqual(en["text"].count(jobs.NOT_TRANSLATED), 2)
+
+    # ---- 音声ファイル
+
+    def start_speech(self, doc: dict, job_id: str, **body) -> dict:
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test"}):
+            r = self.client.post(
+                f"/api/documents/{doc['id']}/speech/start",
+                json={"version_id": doc["current_version_id"], "job_id": job_id, **body},
+            )
+        self.assertEqual(r.status_code, 202, r.text)
+        return r.json()
+
+    def test_speech_model_is_offered_separately(self):
+        c = self.client.get("/api/config").json()
+        self.assertEqual(c["speech_model"]["id"], "speech-a")
+        self.assertNotIn("speech-a", [m["id"] for m in c["models"]])
+
+    def test_speech_estimate_gives_the_length_and_cost(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx(3))["document"]
+        r = self.client.post(f"/api/documents/{doc['id']}/speech/estimate", json={"version_id": doc["current_version_id"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        e = r.json()
+        self.assertEqual((e["model"], e["requests"]), ("speech-a", 3))
+        self.assertGreater(e["seconds"], 0)
+        self.assertLess(e["jpy_low"], e["jpy_high"])
+
+    def test_speech_makes_one_mp3_for_the_version(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx(3))["document"]
+        job = self.start_speech(doc, "sp-1")
+        self.assertEqual((job["kind"], job["document_id"]), ("speech", doc["id"]))
+        self.assertEqual(self.wait_job("sp-1")["status"], "done")
+        # 区切りの行も一緒に読ませる
+        self.assertEqual(len(FAKE.speech_calls), 3)
+        first = min(FAKE.speech_calls, key=lambda c: c["name"])  # 同時に頼むので、来た順はばらばら
+        self.assertTrue(first["text"].startswith("1枚目（全3枚）"), first["text"])
+        doc = self.client.get(f"/api/documents/{doc['id']}").json()
+        [audio] = doc["audio"]
+        self.assertEqual((audio["version_id"], audio["missing"], audio["job_id"]), (doc["current_version_id"], 0, None))
+        self.assertGreater(audio["seconds"], 0)
+        [cost] = [c for c in doc["extra_costs"] if c["kind"] == "speech"]
+        self.assertEqual(cost["note"], "原文の第1版の音声")
+        self.assertEqual(cost["cost"]["requests"], 3)
+        # 変換履歴に「音声あり」の印
+        [item] = [d for d in self.client.get("/api/documents").json() if d["id"] == doc["id"]]
+        self.assertTrue(item["has_audio"])
+        r = self.client.get(f"/api/documents/{doc['id']}/audio/{audio['version_id']}")
+        self.assertEqual((r.status_code, r.headers["content-type"]), (200, "audio/mpeg"))
+        self.assertEqual(r.content[0], 0xFF)  # MP3 のフレームの頭
+        self.assertEqual(len(r.content), audio["bytes"])
+        self.assertFalse(store.job_dir("sp-1").exists())
+        # 文書を消すと音声も消える
+        self.client.delete(f"/api/documents/{doc['id']}")
+        self.assertFalse(store.audio_path(doc["id"], audio["version_id"]).exists())
+
+    def test_speech_pauses_and_makes_the_rest_later(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx(3))["document"]
+        with mock.patch.object(jobs, "PARALLEL_REQUESTS", 1):
+            self.start_speech(doc, "sp-rest", limit_jpy=0.000001)
+            paused = self.wait_job("sp-rest", until=("paused", "done", "error"))
+            self.assertEqual((paused["status"], paused["done"]), ("paused", 1))
+            self.assertEqual(self.client.post("/api/jobs/sp-rest/finish").status_code, 200)
+            d = self.client.get(f"/api/documents/{doc['id']}").json()
+            [audio] = d["audio"]
+            self.assertEqual((audio["missing"], audio["job_id"], audio["status"]), (2, "sp-rest", "done"))
+            first = audio["bytes"]
+            # 途中まで作った版は、作り始めずに「残りを音声にする」へ
+            with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test"}):
+                r = self.client.post(
+                    f"/api/documents/{doc['id']}/speech/start",
+                    json={"version_id": doc["current_version_id"], "job_id": "sp-again"},
+                )
+            self.assertEqual(r.status_code, 409, r.text)
+            FAKE.reset()
+            self.assertEqual(self.client.post("/api/jobs/sp-rest/resume", json={"extra_jpy": None}).status_code, 200)
+            self.wait_job("sp-rest", until=("done",))
+        self.assertEqual(len(FAKE.speech_calls), 2)
+        d = self.client.get(f"/api/documents/{doc['id']}").json()
+        [audio] = d["audio"]
+        self.assertEqual((audio["missing"], audio["job_id"]), (0, None))
+        self.assertGreater(audio["bytes"], first)
+        costs = [c for c in d["extra_costs"] if c["kind"] == "speech"]
+        self.assertEqual([c["cost"]["requests"] for c in costs], [1, 2])
+        self.assertFalse(store.job_dir("sp-rest").exists())
+
+    def test_speech_needs_the_key(self):
+        doc = self.convert_ok()["document"]
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            r = self.client.post(
+                f"/api/documents/{doc['id']}/speech/start",
+                json={"version_id": doc["current_version_id"], "job_id": "sp-nokey"},
+            )
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("Google", r.json()["detail"])
+        self.assertIsNone(store.get_job("sp-nokey"))
+
+    def test_speech_refuses_models_that_cannot_speak(self):
+        doc = self.convert_ok()["document"]
+        r = self.client.post(
+            f"/api/documents/{doc['id']}/speech/estimate", json={"version_id": doc["current_version_id"], "model": "model-a"}
+        )
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_unfinished_jobs_are_resumed_at_startup(self):
+        store.create_job("job-left", "left.png", ".png", "model-a", mode="now")
+        store.update_job("job-left", status="running")
+        self.assertIn("job-left", jobs.recover_jobs())
+        store.delete_job("job-left")
+
+    # ---- 料金の見積もり・上限・二重実行
+
+    def test_llm_calls_stop_at_the_usage_limit(self):
+        # 承知した料金の上限（Usage.limit_usd）に達したら、次の呼び出しはしない（一時停止の仕組みで使う）
+        usage = llm.Usage(model="model-a")
+        usage.limit_usd = 1e-9
+        llm.call("s", [{"type": "text", "text": "a"}], "1", usage)
+        with self.assertRaises(llm.BudgetError):
+            llm.call("s", [{"type": "text", "text": "b"}], "2", usage)
+        self.assertEqual(len(FAKE.calls), 1)
+
+    def test_chat_estimate_covers_the_longest_reply(self):
+        doc = self.convert_ok()["document"]
+        e = self.client.post(f"/api/documents/{doc['id']}/chat/estimate", json={"model": "model-b"}).json()
+        self.assertEqual(e["model"], "model-b")
+        self.assertLess(e["jpy_low"], e["jpy_high"])
+        price = llm.find("model-b").price
+        longest = llm.max_output_tokens(llm.find("model-b").provider) * price.output / 1_000_000
+        self.assertGreater(e["usd_high"], longest)
+        # 見積もりのあとも、チャットはふつうに使える
+        r = self.client.post(f"/api/documents/{doc['id']}/chat", json={"instruction": "直して", "model": "model-b"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_the_same_translation_runs_only_once_at_a_time(self):
+        doc = self.convert_ok()["document"]
+        # 英語の翻訳を進めている途中（止まっている）の仕事がある
+        spec = {"doc_id": doc["id"], "version_id": doc["current_version_id"], "lang": "en"}
+        store.create_job("tr-busy", "doc.html（英語）", "", "model-a", mode="now", options={"translate": spec})
+        store.update_job("tr-busy", status="paused")
+        r = self.translate(doc["id"], lang="en")
+        self.assertEqual(r.status_code, 423, r.text)
+        # ほかの言語は作れる
+        self.assertEqual(self.translate(doc["id"], lang="zh-Hans").status_code, 200)
+
+    def test_the_same_file_asks_before_converting_twice(self):
+        import hashlib
+
+        api.CONVERTING[hashlib.sha256(HTML).hexdigest()] = "doc.html"
+        try:
+            r = self.convert()
+            self.assertEqual(r.status_code, 423, r.text)
+            self.assertIn("doc.html", r.json()["detail"])
+            self.convert_ok(allow_duplicate="true")
+        finally:
+            api.CONVERTING.clear()
+
+    # ---- 名前で指定する言語
+
+    THAI = {"status": "known", "code": "th", "label": "タイ語", "page": "หน้า {n} จาก {total}",
+            "slide": "สไลด์ {n} จาก {total}", "figure": "ภาพ"}
+
+    def name_language(self, doc_id: int, name: str, **body):
+        return self.client.post(f"/api/documents/{doc_id}/languages", json={"name": name, **body})
+
+    def test_named_language_is_checked_once_and_can_be_translated(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        FAKE.names = {"タイ語": self.THAI}
+        r = self.name_language(doc["id"], "タイ語")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual((body["status"], body["code"], body["language"]["label"]), ("known", "th", "タイ語"))
+        # 確かめるのは軽いモデル。料金は文書に記録する
+        self.assertEqual(FAKE.name_calls[0]["model"], "model-light")
+        self.assertEqual(body["cost"]["model"], "model-light")
+        self.assertEqual([c["note"] for c in body["document"]["extra_costs"]], ["タイ語"])
+        self.assertAlmostEqual(body["document"]["total_usd"], doc["total_usd"] + body["cost"]["usd"], places=6)
+        # 同じ名前（前後の空白・全角半角の違いも）は、二度は確かめない
+        again = self.name_language(doc["id"], " タイ語 ").json()
+        self.assertEqual((again["code"], again["cost"], len(FAKE.name_calls)), ("th", None, 1))
+        # その言語で翻訳できる。区切りの行はその言語の形
+        r = self.translate(doc["id"], lang="th")
+        self.assertEqual(r.status_code, 200, r.text)
+        after = r.json()["document"]
+        [th] = after["translations"]
+        self.assertTrue(th["text"].startswith("สไลด์ 1 จาก 2\n\n"), th["text"])
+        self.assertEqual([l["code"] for l in after["languages"]], ["th"])
+        # 翻訳の指示に入るのは、確かめた名前
+        self.assertIn("タイ語（言語タグ th）", FAKE.calls[-1]["system"])
+        # その言語の版も、ページごとに手で直せる
+        r = self.client.put(
+            f"/api/documents/{doc['id']}/pages/2/text", json={"text": "แก้ไข", "version_id": th["current_version_id"]}
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        [th2] = r.json()["translations"]
+        self.assertIn("สไลด์ 2 จาก 2\n\nแก้ไข", th2["text"])
+
+    def test_unknown_language_names_are_refused_and_remembered(self):
+        doc = self.convert_ok()["document"]
+        r = self.name_language(doc["id"], "あぼろげ語")
+        self.assertEqual((r.status_code, r.json()["status"], r.json()["code"]), (200, "unknown", None))
+        self.assertEqual(self.name_language(doc["id"], "あぼろげ語").json()["cost"], None)
+        self.assertEqual(len(FAKE.name_calls), 1)
+        # 登録していない言語では翻訳できない
+        self.assertEqual(self.translate(doc["id"], lang="xx").status_code, 400)
+        # 長すぎる名前は確かめない
+        self.assertEqual(self.name_language(doc["id"], "あ" * 31).status_code, 422)
+
+    def test_odd_language_forms_are_treated_as_unknown(self):
+        doc = self.convert_ok()["document"]
+        FAKE.names = {
+            "数字だけ": {**self.THAI, "code": "xa", "page": "{n}/{total}"},
+            "番号なし": {**self.THAI, "code": "xb", "slide": "สไลด์"},
+            "タグがおかしい": {**self.THAI, "code": "Thai language"},
+            "英語の形を写した": {**self.THAI, "code": "xc", "page": "Page {n} of {total}"},
+        }
+        for name in FAKE.names:
+            self.assertEqual(self.name_language(doc["id"], name).json()["status"], "unknown", name)
+
+    def test_ambiguous_names_return_candidates_and_builtin_names_map_to_builtins(self):
+        doc = self.convert_ok()["document"]
+        FAKE.names = {
+            "ノルウェー語": {"status": "ambiguous", "candidates": ["ノルウェー語（ブークモール）", "ノルウェー語（ニーノシュク）"]},
+            "english": {"status": "known", "code": "en", "label": "英語", "page": "Page {n} of {total}",
+                        "slide": "Slide {n} of {total}", "figure": "Figure"},
+        }
+        r = self.name_language(doc["id"], "ノルウェー語").json()
+        self.assertEqual((r["status"], len(r["candidates"])), ("ambiguous", 2))
+        r = self.name_language(doc["id"], "English").json()
+        self.assertEqual((r["status"], r["code"], r["language"]), ("known", "en", None))
+
+    def test_translate_makes_a_version_per_language_and_keeps_the_source(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        FAKE.reset()
+        r = self.translate(doc["id"], lang="en", model="model-b")
+        self.assertEqual(r.status_code, 200, r.text)
+        after = r.json()["document"]
+        # 原文は変わらない
+        self.assertEqual((after["text"], after["current_version_id"]), (doc["text"], doc["current_version_id"]))
+        [en] = after["translations"]
+        self.assertEqual((en["lang"], en["current_version"]), ("en", 1))
+        # 変換履歴に、翻訳のある言語の名前
+        [item] = [d for d in self.client.get("/api/documents").json() if d["id"] == doc["id"]]
+        self.assertEqual((item["translation_names"], item["has_audio"]), (["英語"], False))
+        # 区切りの行は英語の形で、プログラムが作る。中身はスライドごとに 1 回ずつ頼む
+        self.assertTrue(en["text"].startswith("Slide 1 of 2\n\n"), en["text"])
+        self.assertIn("\n\n\nSlide 2 of 2\n\n", en["text"])
+        self.assertEqual(len(FAKE.calls), 2)
+        self.assertTrue(all(c["model"] == "model-b" for c in FAKE.calls))
+        self.assertIn("英語に翻訳", FAKE.calls[0]["system"])
+        self.assertNotIn("1枚目（全2枚）", FAKE.calls[0]["content"][0]["text"])
+        # 料金は翻訳の版に記録し、文書の合計にも入る
+        version = next(v for v in after["versions"] if v["lang"] == "en")
+        self.assertEqual((version["origin"], version["parent_number"]), ("translate", 1))
+        self.assertEqual(r.json()["cost"]["requests"], 2)
+        self.assertGreater(after["translation_jpy"], 0)
+
+    def test_easy_japanese_uses_the_rewriting_prompt(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        FAKE.reset()
+        r = self.translate(doc["id"], lang="ja-easy")
+        self.assertEqual(r.status_code, 200, r.text)
+        system = FAKE.calls[0]["system"]
+        self.assertIn("やさしい日本語", system)
+        self.assertIn("漢語", system)
+        self.assertIn("1枚目（全部で2枚）", r.json()["document"]["translations"][0]["text"])
+
+    def test_translate_only_from_a_source_version(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        en = self.translate(doc["id"], lang="zh-Hans").json()["document"]["translations"][0]
+        self.assertIn("第1张幻灯片（共2张）", en["text"])
+        r = self.translate(doc["id"], lang="en", version_id=en["current_version_id"])
+        self.assertEqual(r.status_code, 400)
+        # 名前で指定していない言語は 400
+        self.assertEqual(self.translate(doc["id"], lang="fr").status_code, 400)
+        self.assertEqual(self.translate(999999, lang="en").status_code, 404)
+
+    def test_translate_estimate_calls_no_llm(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        FAKE.reset()
+        r = self.client.post(f"/api/documents/{doc['id']}/translate/estimate", json={"lang": "en"})
+        self.assertEqual(r.status_code, 200, r.text)
+        est = r.json()
+        self.assertEqual(est["requests"], 2)
+        self.assertLessEqual(est["jpy_low"], est["jpy_high"])
+        self.assertIn("model-b", est["by_model"])
+        self.assertEqual(FAKE.calls, [])
+
+    def test_chat_and_page_edit_on_a_translation(self):
+        doc = self.convert_ok(name="slides.pptx", data=make_pptx())["document"]
+        en1 = self.translate(doc["id"], lang="en").json()["document"]["translations"][0]
+        # 手で直す：区切りの行（英語）はそのまま、そのページの中身だけ
+        r = self.edit_page(doc["id"], 2, "edited slide two", version_id=en1["current_version_id"])
+        self.assertEqual(r.status_code, 200, r.text)
+        en2 = r.json()["translations"][0]
+        self.assertEqual(en2["current_version"], 2)
+        self.assertIn("Slide 2 of 2\n\nedited slide two", en2["text"])
+        self.assertEqual(r.json()["text"], doc["text"])  # 原文は変わらない
+        # チャットで直すと、英語の第 3 版になる
+        FAKE.chat_edits = [{"old": "edited slide two", "new": "slide two, shorter"}]
+        r = self.client.post(
+            f"/api/documents/{doc['id']}/chat", json={"instruction": "shorter", "version_id": en2["current_version_id"]}
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        en3 = r.json()["document"]["translations"][0]
+        self.assertEqual(en3["current_version"], 3)
+        self.assertIn("slide two, shorter", en3["text"])
+
+    def test_translate_errors_become_status_codes(self):
+        doc = self.convert_ok()["document"]
+        FAKE.fail = llm.CreditError("残高が足りません")
+        self.assertEqual(self.translate(doc["id"], lang="en").status_code, 402)
+        self.assertEqual(self.client.get(f"/api/documents/{doc['id']}").json()["translations"], [])
+
+    def test_translate_from_other_sites_is_refused(self):
+        doc = self.convert_ok()["document"]
+        r = self.client.post(
+            f"/api/documents/{doc['id']}/translate", json={"lang": "en"}, headers={"Origin": "https://evil.example"}
+        )
+        self.assertEqual(r.status_code, 403)
+
     # ---- ゆっくり変換
 
     def start_job(self, job_id: str, **form) -> dict:
@@ -538,8 +1204,11 @@ class ApiTest(unittest.TestCase):
         self.assertEqual((item["source_name"], item["filename"]), ("二つ目.png", "二つ目.txt"))
         self.assertEqual((item["pages"], item["page_unit"], item["version_count"], item["current_version"]), (1, "ページ", 1, 1))
         self.assertTrue(item["has_original"])
-        self.assertAlmostEqual(item["total_usd"], usd(2.0, 10.0))
+        # 変換と、原文の言語の判定（軽いモデル）
+        self.assertAlmostEqual(item["total_usd"], usd(2.0, 10.0) + usd(0.5, 1.0))
         self.assertNotIn("text", item)  # 一覧に本文は入れない
+        # 翻訳も音声ファイルもまだない
+        self.assertEqual((item["translation_names"], item["has_audio"]), ([], False))
 
     def test_progress_while_converting(self):
         self.assertEqual(self.client.get("/api/progress/nothing").status_code, 404)
@@ -548,18 +1217,18 @@ class ApiTest(unittest.TestCase):
 
         def call_and_look(*args, **kw):
             # LLM を呼んでいる最中に、画面と同じく進み具合を問い合わせる
-            seen.append(self.client.get("/api/progress/job-1").json())
+            seen.append(self.client.get("/api/progress/job-progress").json())
             return real_call(*args, **kw)
 
         with mock.patch.object(FAKE, "call", side_effect=call_and_look):
-            self.convert_ok(name="page.png", data=make_png(), job_id="job-1")
-        self.assertEqual(len(seen), 1)
+            self.convert_ok(name="page.png", data=make_png(), job_id="job-progress")
+        self.assertEqual(len(seen), 2)  # 変換と、原文の言語の判定
         snap = seen[0]
         self.assertGreaterEqual(snap["current"], 0)
         self.assertLess(snap["current"], len(snap["stages"]))
         self.assertTrue(all(isinstance(s, str) and s for s in snap["stages"]))
         # 終わったら消える
-        self.assertEqual(self.client.get("/api/progress/job-1").status_code, 404)
+        self.assertEqual(self.client.get("/api/progress/job-progress").status_code, 404)
 
     # ---- 安全：よそのサイトからの書き込み・知らない名前でのアクセスを断る
 
@@ -684,7 +1353,8 @@ class SampleTest(unittest.TestCase):
     def test_pdf_two_columns_sends_image_ocr_and_embedded_text(self):
         doc = self.convert("screenreader.pdf")
         self.assert_pages(doc, 2)
-        first, second = (request_text(c) for c in FAKE.calls)
+        # ページは同時に頼むので、頼んだ順ではなくページの順に並べて見る
+        first, second = (request_text(c) for c in sorted(FAKE.calls, key=lambda c: c["name"]))
         for text in (first, second):
             self.assertIn("OCR 結果", text)
             self.assertIn("埋め込みテキスト", text)
@@ -698,7 +1368,7 @@ class SampleTest(unittest.TestCase):
     def test_scanned_pdf_is_read_by_ocr(self):
         doc = self.convert("screenreader-scan.pdf")
         self.assert_pages(doc, 2)
-        first = request_text(FAKE.calls[0])
+        first = request_text(min(FAKE.calls, key=lambda c: c["name"]))
         self.assertNotIn("埋め込みテキスト", first)  # 文字の情報がない
         self.assertIn("スクリーンリーダー", first)  # 画像から読み取れている
 
@@ -716,9 +1386,11 @@ class SampleTest(unittest.TestCase):
 
     def test_excel_sends_each_sheet_as_text(self):
         doc = self.convert("tenji-block.xlsx")
-        self.assertEqual([c["name"] for c in FAKE.calls], ["シート 年表", "シート JIS規格", "シート 種類と課題"])
+        # シートは同時に頼むので、頼んだ順は決まらない
+        calls = {c["name"]: c for c in FAKE.calls}
+        self.assertEqual(sorted(calls), sorted(["シート 年表", "シート JIS規格", "シート 種類と課題"]))
         self.assertFalse(any(has_image(c) for c in FAKE.calls))
-        timeline, jis, kinds = (request_text(c) for c in FAKE.calls)
+        timeline, jis, kinds = (request_text(calls[f"シート {n}"]) for n in ("年表", "JIS規格", "種類と課題"))
         self.assertIn("結合セル: A1:D1", timeline)
         self.assertIn("三宅精一", timeline)
         self.assertIn("B7: 12", jis)  # 点のてっぺんの直径（数値のセル）

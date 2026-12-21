@@ -33,6 +33,7 @@
   h1 { font-size: 2rem; margin: 0 0 .25rem; line-height: 1.4; }
   h2 { font-size: 1.4rem; margin: 3rem 0 .75rem; padding-bottom: .25rem; border-bottom: 2px solid var(--border); }
   h3 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+  h4 { font-size: 1rem; margin: 1.5rem 0 .4rem; }
   .lead { color: var(--muted); margin: 0; }
   nav ol { padding-left: 1.5rem; }
   code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .88em; background: var(--code-bg); border-radius: 4px; }
@@ -68,6 +69,7 @@
     <li><a href="#structured">Excel・HTML の処理</a></li>
     <li><a href="#output">出力テキストの書き方</a></li>
     <li><a href="#chat">チャットによる修正</a></li>
+    <li><a href="#translate">原文の言語と翻訳</a></li>
     <li><a href="#cost">料金の計算</a></li>
     <li><a href="#system">システム構成</a></li>
     <li><a href="#limits">分かっている限界</a></li>
@@ -98,7 +100,7 @@
     <li><strong>PDF への統一</strong>PowerPoint・Word は LibreOffice（ヘッドレス）で PDF に変換。画像はそのまま 1 ページとして扱う形。</li>
     <li><strong>ページごとの画像化</strong>pypdfium2 で 200 dpi の画像に変換。同時に、PDF に埋め込まれた文字データ（テキスト層）も取り出し。</li>
     <li><strong>OCR でレイアウトと文字の読み取り</strong>国立国会図書館の NDLOCR-Lite で、レイアウトを認識し、行ごとの文字・座標・縦書きか横書きか・読む順番を取得。</li>
-    <li><strong>LLM で再構成</strong>ページ画像と、上の文字情報をまとめて LLM（既定は Claude Sonnet 5.5。<a href="#cost">8 章</a>）に渡し、読む順番・見出し・表の文章化・図の説明の組み立てを依頼。ページは 4 つずつ並行処理。</li>
+    <li><strong>LLM で再構成</strong>ページ画像と、上の文字情報をまとめて LLM（既定は Claude Sonnet 5.5。<a href="#cost">9 章</a>）に渡し、読む順番・見出し・表の文章化・図の説明の組み立てを依頼。ページは 4 つずつ並行処理。</li>
     <li><strong>区切りを付けて結合</strong>各ページの先頭に「3ページ目（全10ページ）」「5枚目（全12枚）」の行を付けて 1 つのテキストに結合。</li>
   </ol>
 
@@ -184,6 +186,7 @@
     <li>箇条書きは行頭に「・」、番号付きは「1. 」。</li>
     <li>表はそのまま並べず、「〜についての表。〇行。」と一言添えてから、行ごとに「項目名：値、項目名：値。」の文章にすること。</li>
     <li>文字以外の要素は、内容理解に必要なものだけ「［図：〜］」と短く説明すること。</li>
+    <li>元の文書と同じ言語で書くこと（<a href="#translate">8 章</a>）。</li>
     <li>元の文書に書かれていないことは書かないこと。ページの向き・読む順番・レイアウトの説明や、内容の要約・補足を足さないこと（足してよいのは、図の説明と表の一言だけ）。</li>
     <li>ページの最初や最後で文が途中で切れていたら、切れたところまでをそのまま書くこと。続きを推測して補ったり、文を締めくくったりしないこと。</li>
   </ul>
@@ -329,15 +332,76 @@
   </ul>
 </section>
 
+<section aria-labelledby="translate">
+  <h2 id="translate">8. 原文の言語と翻訳</h2>
+  <h3>原文の言語の判定</h3>
+  <p>変換の結果を保存するときに、読み上げテキストの冒頭約 2,000 字（区切りの行を除く）を LLM に渡し、本文の主な言語を答えさせる（<code>backend/language.py</code>）。答えは日本語・英語・中国語（簡体字）・中国語（繁体字）・韓国語・その他のどれか（構造化出力）。判定した言語は文書に保存し、本文の <code>lang</code> 属性と、翻訳の選択肢に使う。</p>
+  <ul>
+    <li><strong>軽いモデル。</strong>変換に選んだモデルと同じ会社の安いモデルで判定（<code>backend/models.yaml</code> の <code>light: true</code>。Claude Haiku 5.5、GPT-6 Luna、Gemini 3.1 Flash-Lite）。1 回 約 0.01 円（Claude Haiku 5.5、入力 687 トークン・出力 11 トークン、2026年12月20日）。料金は変換の見積もりと文書の料金に含める。</li>
+    <li><strong>判定できなかったとき。</strong>判定に失敗しても変換の結果は保存し、文字の種類（かな・漢字・ハングル・ラテン文字の数）から推定。画面では「（推定）」と示す。</li>
+    <li><strong>直し方。</strong>画面の「原文の言語」の「変更」で直せる（<code>PUT /api/documents/{id}/source-lang</code>。LLM は呼ばない）。</li>
+  </ul>
+  <h3>日本語以外の原文</h3>
+  <ul>
+    <li>変換の指示で、元の文書と同じ言語で書くこと（翻訳しないこと）と、表の一言・図の説明・紙面のページ番号の行もその言語で書くことを指示（例：英語なら「Table about 〜. 3 rows.」「[Figure: 〜]」「Printed page number: 38」）。</li>
+    <li>英語・中国語（簡体字）と判定した文書は、保存するときに区切りの行をその言語の形（下の表）に書き換える。そのほかの言語の文書の区切りの行は日本語の形のまま。</li>
+  </ul>
+  <h3>翻訳</h3>
+  <p>変換したあと、原文の読み上げテキストから、日本語・英語・中国語（簡体字）・やさしい日本語の読み上げテキストを作れる。画面では「この文書について」の「言語」で言語を選び、「英語の読み上げテキストを作る」などのボタンで作成。選択肢には、原文と同じ言語は出さない（日本語の文書なら「日本語」、英語の文書なら「英語」）。API は <code>POST /api/documents/{id}/translate</code>（<code>backend/translate.py</code>）。</p>
+  <h4>しくみ</h4>
+  <ul>
+    <li><strong>もとは原文の読み上げテキスト。</strong>ページの画像や OCR の結果は使わず、選んでいる原文の版の本文を訳す。</li>
+    <li><strong>ページごとの依頼。</strong>本文を区切りの行でページに分け、ページの中身だけを LLM に渡す。6,000 字を超えるページと、区切りのない文書（Excel・HTML）は、空行の位置で分割。4 つずつ並行処理。</li>
+    <li><strong>区切りの行はプログラムが作成。</strong>LLM には訳させず、目標の言語の形で付ける。LLM の返事に区切りの行と同じ形の行があれば除去。</li>
+  </ul>
+  <table>
+    <thead><tr><th scope="col">言語</th><th scope="col">ページの区切り</th><th scope="col">スライドの区切り</th><th scope="col">図の説明</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">日本語</th><td>3ページ目（全10ページ）</td><td>5枚目（全12枚）</td><td>［図：〜］</td></tr>
+      <tr><th scope="row">英語</th><td>Page 3 of 10</td><td>Slide 5 of 12</td><td>[Figure: 〜]</td></tr>
+      <tr><th scope="row">中国語（簡体字）</th><td>第3页（共10页）</td><td>第5张幻灯片（共12张）</td><td>［图：〜］</td></tr>
+      <tr><th scope="row">やさしい日本語</th><td>3ページ目（全部で10ページ）</td><td>5枚目（全部で12枚）</td><td>［図：〜］</td></tr>
+    </tbody>
+  </table>
+  <h4>日本語・英語・中国語の指示（要点）</h4>
+  <ul>
+    <li>視覚障害のある人の情報保障のための読み上げテキストであることと、その作り（<a href="#output">6 章</a>の書き方）を伝え、翻訳でも保つこと。</li>
+    <li>書かれていることだけを訳すこと。説明・注釈・要約・前置きを足さないこと。</li>
+    <li>行の数と順番を変えないこと。</li>
+    <li>箇条書きの記号、表と図の説明の形は、目標の言語で読み上げやすい形にすること（例：「Table about 〜. 3 rows.」「Printed page number: 38」）。</li>
+    <li>数字・単位・固有名詞は正確に訳すこと。日本語の人名はヘボン式。分からないところを推測で補わないこと。</li>
+  </ul>
+  <h4>やさしい日本語の指示（要点）</h4>
+  <p>翻訳ではなく書き換え（原文が日本語以外なら、やさしい日本語に訳す）。読み上げテキストの作り（見出し・箇条書き・表・図の説明・紙面のページ番号）は保ち、行の数は変わってよい。</p>
+  <ul>
+    <li>1 文に 1 つのこと。「です・ます」で書くこと。</li>
+    <li>難しい言葉は言い換えること。言い換えられない大事な言葉は残し、あとに（　）で短く説明すること。</li>
+    <li>漢語（音読みの熟語）は、なるべくわかりやすい言い方にすること（例：「確認する」→「たしかめる」、「提出する」→「出す」）。</li>
+    <li>二重否定・受け身・遠回しな言い方を避けること。</li>
+    <li>細かいことや例はまとめてよいが、日付・時間・場所・金額・数字・するべきこと・してはいけないことは省かないこと。</li>
+    <li>漢字はそのまま使い、ふりがなは付けないこと（スクリーンリーダーで読む前提）。</li>
+  </ul>
+  <h4>版と表示</h4>
+  <ul>
+    <li><strong>言語ごとの版の流れ。</strong>翻訳の第 1 版は原文の版から作ったもので、どの原文の版から作ったかを記録。チャットや手での修正、「使用する版」の選択も言語ごと。原文を直したあとは「原文の第◯版から作り直す」で、その言語の新しい版を作成。</li>
+    <li><strong>lang 属性。</strong>本文と区切りの行に <code>lang</code>（<code>en</code>・<code>zh-Hans</code>・<code>ja</code>）を付け、スクリーンリーダーがその言語の声で読む形。</li>
+    <li><strong>読み方の形式。</strong><a href="#output">6 章</a>の 2 つの形式は、言語ごとの形で置き換え（例：英語の「ことばで示す」は「Slide 2.」「Figure description: 〜.」）。</li>
+    <li><strong>ファイル名。</strong>ダウンロードするファイル名に言語の印（<code>_en</code>・<code>_zh</code>・<code>_やさしい日本語</code>）。</li>
+  </ul>
+  <h4>料金</h4>
+  <p>翻訳の前に見積もりを出す（<code>POST /api/documents/{id}/translate/estimate</code>。LLM は呼ばない）。原文の文字数から、入力は 1.0 倍、出力は日本語 1.0 倍・英語 0.8 倍・中国語 0.9 倍・やさしい日本語 1.1 倍のトークン、指示文は約 700 トークン（キャッシュの前提は変換と同じ）として計算し、0.6〜1.5 倍の幅で表示。翻訳の料金は、文書の料金の合計と内訳に含める。</p>
+  <p>実測：原文 1,428 字・2 ページの文書を英語に、約 3.7 円（Claude Sonnet 5.5、見積もり 1.6〜4.0 円、2026年12月20日）。</p>
+</section>
+
 <section aria-labelledby="cost">
-  <h2 id="cost">8. 料金の計算</h2>
-  <p>モデルは、画面の設定（歯車）で Claude Sonnet 5.5（既定）、GPT-6.2 Sol、Gemini 3.8 Flash から選ぶ。選んだモデルは、読み上げテキストの生成とチャットの両方で使う。Claude Sonnet 5.5 で安全上の理由で応答が断られたときは、サーバー側のフォールバック機能で別モデルが応答することがあり、その場合は応答したモデルの料金で計算する。100 万トークンあたりの料金は次のとおり（2026年12月19日時点）。</p>
+  <h2 id="cost">9. 料金の計算</h2>
+  <p>モデルは、画面の設定（歯車）で Claude Sonnet 5.5（既定）、GPT-6.2 Sol、Gemini 3.8 Flash から選ぶ。選んだモデルは、読み上げテキストの生成・チャット・翻訳で使う。Claude Sonnet 5.5 で安全上の理由で応答が断られたときは、サーバー側のフォールバック機能で別モデルが応答することがあり、その場合は応答したモデルの料金で計算する。100 万トークンあたりの料金は次のとおり（Claude と GPT は2026年12月19日時点、Gemini は2027年1月1日からの単価）。</p>
   <table>
     <thead><tr><th scope="col">項目</th><th scope="col">Claude Sonnet 5.5</th><th scope="col">GPT-6.2 Sol</th><th scope="col">Gemini 3.8 Flash</th></tr></thead>
     <tbody>
-      <tr><th scope="row">入力</th><td>2.00 ドル</td><td>2.00 ドル</td><td>0.75 ドル</td></tr>
-      <tr><th scope="row">出力（思考を含む）</th><td>10.00 ドル</td><td>10.00 ドル</td><td>3.75 ドル</td></tr>
-      <tr><th scope="row">キャッシュからの読み込み</th><td>0.10 ドル</td><td>0.10 ドル</td><td>0.075 ドル</td></tr>
+      <tr><th scope="row">入力</th><td>2.00 ドル</td><td>2.00 ドル</td><td>1.50 ドル</td></tr>
+      <tr><th scope="row">出力（思考を含む）</th><td>10.00 ドル</td><td>10.00 ドル</td><td>7.50 ドル</td></tr>
+      <tr><th scope="row">キャッシュからの読み込み</th><td>0.10 ドル</td><td>0.10 ドル</td><td>0.15 ドル</td></tr>
       <tr><th scope="row">キャッシュへの書き込み</th><td>2.50 ドル（5 分）</td><td>2.50 ドル（30 分）</td><td>なし</td></tr>
     </tbody>
   </table>
@@ -346,7 +410,7 @@
 </section>
 
 <section aria-labelledby="system">
-  <h2 id="system">9. システム構成</h2>
+  <h2 id="system">10. システム構成</h2>
   <table>
     <thead><tr><th scope="col">部分</th><th scope="col">技術</th><th scope="col">場所</th></tr></thead>
     <tbody>
@@ -366,18 +430,19 @@
 </section>
 
 <section aria-labelledby="limits">
-  <h2 id="limits">10. 分かっている限界</h2>
+  <h2 id="limits">11. 分かっている限界</h2>
   <ul>
     <li><strong>Word の描画で欠けた文字は補完不可。</strong>LibreOffice の描画が Word と違うことがあり、テストでは2段組の中の横に広い表の3列目が消えた。PowerPoint と違ってページと元の文字の対応が取れないため、未対応。</li>
     <li><strong>図の説明は LLM が画像から書いたもの。</strong>OCR の裏付けがないため、ロゴの名前などに誤りが混じる場合あり。</li>
     <li>処理時間は 1 ページあたり数十秒。変換が終わるまで画面は待ち状態。</li>
     <li>チャットは元の画像を見ていないので、図の中身についての質問には答えられない場合あり。</li>
+    <li><strong>翻訳は原文の読み上げテキストから作成。</strong>原文の読み取りの誤りは、翻訳にもそのまま残る。</li>
     <li>古い形式（.ppt、.doc、.xls）には未対応。</li>
   </ul>
 </section>
 
 <section aria-labelledby="tests">
-  <h2 id="tests">11. 検証の記録</h2>
+  <h2 id="tests">12. 検証の記録</h2>
   <p>2026年12月5日に、手元の資料と、自作のテスト用ファイルで確認した。</p>
   <table>
     <thead><tr><th scope="col">資料</th><th scope="col">結果</th></tr></thead>
@@ -386,7 +451,7 @@
       <tr><th scope="row">製品チラシ PDF（2ページ、濃い背景・表・図）</th><td>OCR だけでは抜けた紺色の背景の機能一覧表も読めた。埋め込みテキストは文字化けしていたが、画像と照合して正しく使い分けた。</td></tr>
       <tr><th scope="row">PowerPoint（6枚、非表示スライド・表・代替テキスト付きグラフ）</th><td>非表示の3枚目があっても番号がずれない。グラフは代替テキストの数値で説明された。</td></tr>
       <tr><th scope="row">昭和の年報の見開き（PDF にしたもの）</th><td>「紙面のページ番号：38、39」を正しく出力。</td></tr>
-      <tr><th scope="row">Word（2段組・表）</th><td>本文は正しい。表の3列目が LibreOffice の描画で欠けた（10 章）。</td></tr>
+      <tr><th scope="row">Word（2段組・表）</th><td>本文は正しい。表の3列目が LibreOffice の描画で欠けた（11 章）。</td></tr>
       <tr><th scope="row">Excel・HTML</th><td>非表示シート・ナビゲーション・フッターが除かれ、表は行ごとの文章になった。</td></tr>
       <tr><th scope="row">チャット</th><td>質問ではテキストが変わらず、修正の指示では指定箇所だけが変わった。</td></tr>
       <tr><th scope="row">版の管理</th><td>第 1 版に戻して別の修正を頼むと、はじめは別の枝（第 2 版）の修正まで入ってしまった。会話を「直す版に至る流れ」だけに絞ってからは、頼んだ修正だけが入るようになった。第 2 版から直した第 5 版にも、第 2 版の修正と新しい修正だけが入った。</td></tr>

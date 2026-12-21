@@ -40,6 +40,9 @@ class Usage:
     # 頼むモデル（models.yaml の id）。料金は、実際に応答したモデルで計算する
     model: str = field(default_factory=lambda: registry.default_model().id)
     batch: bool = False  # ゆっくり変換（Batch API、半額）で払ったか
+    # 利用者が承知した料金の上限（米ドル）。超えたら次の呼び出しをせずに BudgetError（llm.call が確かめる）。
+    # 同時に頼んでいる分（最大 PARALLEL_REQUESTS）は止められないので、その分だけ超えることがある
+    limit_usd: float | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def add(
@@ -60,6 +63,16 @@ class Usage:
             self.cache_write_tokens += cache_write
             self.usd += usd
             self.requests += 1
+
+    def absorb(self, d: dict) -> None:
+        """別に数えた使用量（to_dict の形）を足す。ページごとに残した使用量を、変換全体にまとめるときに使う。"""
+        with self._lock:
+            self.input_tokens += d["input_tokens"]
+            self.output_tokens += d["output_tokens"]
+            self.cache_read_tokens += d["cache_read_tokens"]
+            self.cache_write_tokens += d["cache_write_tokens"]
+            self.usd += d["usd"]
+            self.requests += d["requests"]
 
     def to_dict(self) -> dict:
         return {
@@ -115,3 +128,7 @@ class RateLimitError(LLMError):
 
 class UnavailableError(LLMError):
     """混み合っている・一時的に使えない。"""
+
+
+class BudgetError(LLMError):
+    """利用者が承知した料金の上限（Usage.limit_usd）を超えたので、次の呼び出しをしなかった。"""

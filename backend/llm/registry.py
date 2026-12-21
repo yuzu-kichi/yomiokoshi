@@ -6,7 +6,9 @@ from pathlib import Path
 
 import yaml
 
-PROVIDERS = ("anthropic", "openai", "gemini")
+PROVIDERS = ("anthropic", "openai", "gemini", "fake")
+# 偽の LLM（開発用。お金はかからない）。画面のアドレスに ?fake=1 を付けたときだけ選べ、既定のモデルにはならない
+FAKE = "fake"
 
 
 def _models_file() -> Path:
@@ -41,6 +43,24 @@ class Model:
     hidden: bool = False
     enabled: bool = True
     batch: bool = True  # ゆっくり変換（Batch、半額）が使えるか
+    light: bool = False  # 軽い用途（原文の言語の判定など）に使う、その会社の安いモデルか
+    fake: "FakeSettings | None" = None  # 偽の LLM の動き（provider が fake のときだけ）
+    speech: bool = False  # 音声ファイルを作るモデル（読み上げテキストを声にする）。変換・翻訳・チャットの選択肢には出さない
+
+    @property
+    def dev(self) -> bool:
+        """偽の LLM（開発用）か。"""
+        return self.provider == FAKE
+
+
+@dataclass(frozen=True)
+class FakeSettings:
+    """偽の LLM の動き（models.yaml の fake: の下）。"""
+
+    delay: float = 1.0  # 1 回の呼び出しで待つ秒数
+    ocr: bool = False  # 変換で本物の OCR を通すか（false なら飛ばす）
+    costly_from: int = 0  # このページ（ページでないものは、この回の呼び出し）から、使ったことにする量を costly_scale 倍にする（0 ならしない）
+    costly_scale: float = 1.0
 
 
 class ModelsFileError(ValueError):
@@ -81,9 +101,10 @@ def load(path: Path = MODELS_FILE) -> list[Model]:
             cache_read=_number(path, f"{where}.cache_read", p.get("cache_read", price_in)),
             cache_write=_number(path, f"{where}.cache_write", p.get("cache_write", price_in)),
         )
-        for flag in ("hidden", "enabled", "batch"):
+        for flag in ("hidden", "enabled", "batch", "light", "speech"):
             if flag in e and not isinstance(e[flag], bool):
                 raise ModelsFileError(f"{path.name}: {e['id']} の {flag} は true か false で書いてください")
+        fake = _fake_settings(path, e) if e["provider"] == FAKE else None
         models.append(
             Model(
                 str(e["id"]),
@@ -93,14 +114,32 @@ def load(path: Path = MODELS_FILE) -> list[Model]:
                 e.get("hidden", False),
                 e.get("enabled", True),
                 e.get("batch", True),
+                e.get("light", False),
+                fake,
+                e.get("speech", False),
             )
         )
     ids = [m.id for m in models]
     if dup := sorted({i for i in ids if ids.count(i) > 1}):
         raise ModelsFileError(f"{path.name}: 同じ id が 2 回あります：{', '.join(dup)}")
-    if not any(m.enabled and not m.hidden for m in models):
+    if not any(m.enabled and not m.hidden and not m.dev and not m.speech for m in models):
         raise ModelsFileError(f"{path.name}: 使えるモデル（enabled で、hidden でないもの）が 1 つもありません")
     return models
+
+
+def _fake_settings(path: Path, e: dict) -> FakeSettings:
+    f = e.get("fake") or {}
+    if not isinstance(f, dict) or set(f) - {"delay", "ocr", "costly_from", "costly_scale"}:
+        raise ModelsFileError(f"{path.name}: {e['id']} の fake: には delay・ocr・costly_from・costly_scale だけを書けます")
+    if "ocr" in f and not isinstance(f["ocr"], bool):
+        raise ModelsFileError(f"{path.name}: {e['id']} の fake.ocr は true か false で書いてください")
+    where = f"{e['id']} の fake"
+    return FakeSettings(
+        delay=_number(path, f"{where}.delay", f.get("delay", 1.0)),
+        ocr=f.get("ocr", False),
+        costly_from=int(_number(path, f"{where}.costly_from", f.get("costly_from", 0))),
+        costly_scale=_number(path, f"{where}.costly_scale", f.get("costly_scale", 1.0)),
+    )
 
 
 _models: list[Model] | None = None
@@ -116,7 +155,12 @@ def models() -> list[Model]:
 
 def default_model() -> Model:
     """既定のモデル：使えるもの（enabled で、hidden でないもの）のうち、いちばん上。"""
-    return next(m for m in models() if m.enabled and not m.hidden)
+    return next(m for m in models() if m.enabled and not m.hidden and not m.dev and not m.speech)
+
+
+def light_model(provider: str) -> Model | None:
+    """その会社の軽い用途のモデル（light: true で enabled のもののうち、いちばん上）。なければ None。"""
+    return next((m for m in models() if m.light and m.enabled and not m.speech and m.provider == provider), None)
 
 
 def find(model_id: str) -> Model | None:

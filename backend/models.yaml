@@ -1,11 +1,15 @@
 # よみおこしで使う LLM の一覧。使えるもの（enabled で、hidden でないもの）のうち、いちばん上が既定のモデル。
 #
 #   id                API に渡すモデル名
-#   provider          どの会社の API で呼ぶか：anthropic / openai / gemini
+#   provider          どの会社の API で呼ぶか：anthropic / openai / gemini（fake は偽の LLM。いちばん下を参照）
 #   label             画面に出す名前
 #   enabled           false にすると使わない（書いたまま止めておける。省略すると true）
 #   hidden            true なら画面の選択肢に出さない（料金の計算にだけ使う）
 #   batch             false ならゆっくり変換（Batch、半額）を使わない（省略すると true）
+#   light             true なら、その会社の軽い用途（原文の言語の判定、言語の名前の確認）に使う安いモデル。
+#                     画面の選択肢には出さないので hidden: true と一緒に書く。変換に選んだモデルと同じ会社のものを使う
+#   speech            true なら、読み上げテキストを声にして音声ファイルを作るモデル（変換・翻訳・チャットの選択肢には出さない）。
+#                     enabled のもののうち、いちばん上を使う。いまは provider: gemini だけに対応
 #   usd_per_1m_tokens 100 万トークンあたりの米ドル（各社の公式の料金表と同じ単位）
 #     input        入力
 #     output       出力
@@ -37,8 +41,8 @@ models:
       cache_read: 0.10
       cache_write: 2.50
 
-  # Google の Gemini。料金は https://aistudio.google.com/docs/pricing の Paid tier・Standard（2026-12-19 に確認）。
-  # 出力には考えた分（thinking）を含む。2027-01-01 から入力 1.50・出力 7.50・キャッシュ読込 0.15 に上がるので、そのとき書き直す。
+  # Google の Gemini。料金は https://aistudio.google.com/docs/pricing の Paid tier・Standard の、2027-01-01 からの単価（2026-12-21 に確認）。
+  # 出力には考えた分（thinking）を含む。2026-12-31 までは入力 0.75・出力 3.75・キャッシュ読込 0.075 なので、それまでは画面の料金が実際の倍になる。
   # 有料枠（支払いの設定をしたプロジェクト）では、送った内容は Google の改良に使われない。
   # Gemini のゆっくり変換（Batch）はまだ作っていないので batch: false。
   - id: gemini-3.8-flash
@@ -47,9 +51,9 @@ models:
     enabled: true
     batch: false
     usd_per_1m_tokens:
-      input: 0.75
-      output: 3.75
-      cache_read: 0.075
+      input: 1.50
+      output: 7.50
+      cache_read: 0.15
 
   # Sonnet 5.5 が応答を断ったとき、API が自動で切り替えて応答することがある（server-side fallback）。
   # そのときの料金の計算用
@@ -62,3 +66,86 @@ models:
       output: 10.00
       cache_read: 0.20
       cache_write: 2.50
+
+  # 軽い用途（原文の言語の判定、言語の名前の確認）に使う、各社の安いモデル。変換に選んだモデルと同じ会社のものを使う
+  # Anthropic。料金は https://platform.claude.com/docs/en/models/haiku-5-5/overview の、プロンプトが 100,000 トークン以下の分（2026-12-20 に確認）
+  - id: claude-haiku-5-5
+    provider: anthropic
+    label: Claude Haiku 5.5
+    hidden: true
+    light: true
+    usd_per_1m_tokens:
+      input: 0.10
+      output: 0.50
+      cache_read: 0.01
+      cache_write: 0.125
+
+  # OpenAI。料金は https://developers.openai.com/api/docs/pricing の Standard、入力 272K トークン以下（2026-12-20 に確認）
+  - id: gpt-6-luna
+    provider: openai
+    label: GPT-6 Luna
+    hidden: true
+    light: true
+    usd_per_1m_tokens:
+      input: 0.10
+      output: 0.50
+      cache_read: 0.01
+      cache_write: 0.125
+
+  # Google。料金は https://aistudio.google.com/docs/pricing の Paid tier・Standard（2026-12-21 に確認。2027-01-01 からも同じ）。出力には考えた分を含む
+  - id: gemini-3.1-flash-lite
+    provider: gemini
+    label: Gemini 3.1 Flash-Lite
+    hidden: true
+    light: true
+    usd_per_1m_tokens:
+      input: 0.25
+      output: 1.50
+      cache_read: 0.025
+
+  # 音声ファイルを作るモデル。料金は https://aistudio.google.com/docs/pricing の Standard の、2027-01-01 からの単価（2026-12-21 に確認）。
+  # 出力は音声（1 秒 25 トークン）。2026-12-31 までは入力 0.50・出力 9.00 なので、それまでは画面の料金が実際の倍になる。
+  - id: gemini-3.8-flash-tts
+    provider: gemini
+    label: Gemini 3.8 Flash TTS
+    speech: true
+    usd_per_1m_tokens:
+      input: 1.00
+      output: 18.00
+
+  # 偽の LLM（開発用）。お金はかからず、決まった文を返す。画面のアドレスに ?fake=1 を付けたときは、これだけを選べる（ふだんは出さず、既定のモデルにもならない）。
+  # 料金の表示は、頼みごとの大きさから見積もりと同じ考え方で出した量を、下の値段で計算したもの（実際の請求はない）。
+  #   fake.delay         1 回の呼び出しで待つ秒数
+  #   fake.ocr           true なら変換で本物の OCR を通す（省略すると飛ばす）
+  #   fake.costly_from   このページ・翻訳の区切り（どちらでもないものは、この回の呼び出し）から、使ったことにする量を fake.costly_scale 倍にする（見積もりより高くつく場面を作る）
+  - id: fake
+    provider: fake
+    label: 偽の LLM
+    light: true
+    usd_per_1m_tokens:
+      input: 2.00
+      output: 10.00
+    fake:
+      delay: 1
+
+  - id: fake-costly
+    provider: fake
+    label: 偽の LLM（高くつく）
+    usd_per_1m_tokens:
+      input: 2.00
+      output: 10.00
+    fake:
+      delay: 1
+      costly_from: 3
+      costly_scale: 30
+
+  # 偽の LLM の、音声ファイルを作るモデル。短い音（0.5 秒）を返し、料金は読む長さから出す（1 分 340 字）。
+  - id: fake-speech
+    provider: fake
+    label: 偽の音声
+    speech: true
+    usd_per_1m_tokens:
+      input: 1.00
+      output: 18.00
+    fake:
+      delay: 1

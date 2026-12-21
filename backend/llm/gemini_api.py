@@ -11,8 +11,12 @@
 （Gemini API の利用規約）。個人の情報や職場の資料は、無料枠には送らない。有料枠では改良に使われない。
 """
 
+import base64
+import io
 import os
+import re
 import sys
+import wave
 from contextlib import contextmanager
 
 import httpx
@@ -185,6 +189,51 @@ def call(model: str, system: str, content: list[dict], name: str, usage: Usage, 
         file=sys.stderr,
     )
     return _text(name, body)
+
+
+# ---------------------------------------------------------------- 音声（読み上げテキストを声にする）
+
+# 声（Gemini が用意している声の名前）
+VOICE = "Kore"
+
+
+def speak(model: str, text: str, name: str, usage: Usage) -> tuple[bytes, int]:
+    """text をそのまま読ませる。返すのは PCM（16 ビット・モノラル）と標本化周波数。音声の分は出力として払う。"""
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE}}},
+        },
+    }
+    with _translate():
+        reply = _request("POST", f"/models/{model}:generateContent", json=body).json()
+    _add_usage(usage, model, reply)
+    u = reply.get("usageMetadata") or {}
+    print(f"{name}: 入力 {u.get('promptTokenCount')} / 音声 {u.get('candidatesTokenCount')} トークン", file=sys.stderr)
+    blocked = (reply.get("promptFeedback") or {}).get("blockReason")
+    if blocked:
+        raise LLMError(f"{name}: Gemini が応答を断りました（{blocked}）")
+    first = (reply.get("candidates") or [{}])[0]
+    data = next(
+        (p["inlineData"] for p in (first.get("content") or {}).get("parts") or [] if p.get("inlineData")), None
+    )
+    if data is None:
+        raise LLMError(f"{name}: Gemini から音声が返りませんでした（{first.get('finishReason') or '理由不明'}）")
+    if first.get("finishReason") == "MAX_TOKENS":
+        print(f"警告: {name} の音声が途中で終わりました（MAX_TOKENS）", file=sys.stderr)
+    return _pcm(base64.b64decode(data["data"]), data.get("mimeType") or "")
+
+
+def _pcm(audio: bytes, mime: str) -> tuple[bytes, int]:
+    """WAV（ヘッダー付き）か、ヘッダーのない PCM（audio/L16;rate=24000 など）を、PCM と標本化周波数にする。"""
+    if audio[:4] == b"RIFF":
+        with wave.open(io.BytesIO(audio)) as w:
+            if w.getsampwidth() != 2 or w.getnchannels() != 1:
+                raise LLMError("Gemini から思わぬ形の音声が返りました。")
+            return w.readframes(w.getnframes()), w.getframerate()
+    rate = re.search(r"rate=(\d+)", mime)
+    return audio, int(rate.group(1)) if rate else 24000
 
 
 # ---------------------------------------------------------------- ゆっくり変換（対応しない）
