@@ -316,7 +316,7 @@
   </ul>
 
   <h3>LLM を呼べなかったとき</h3>
-  <p>API のクレジット残高が尽きると、Anthropic API は 400 で「Your credit balance is too low」を、OpenAI API は 429 で <code>insufficient_quota</code> を返す。サーバーはこれを見分けて 402 を返し、画面は「エラー：API のクレジットが足りません」と、その会社の管理画面でチャージしてからやり直すよう案内する（エラーは <code>role="alert"</code> なので、すぐ読み上げられる。チャットの指示は入力欄に戻し、保存済みの変換結果や版はそのまま残る）。API キーがない・誤っている、利用回数の上限（429）、各社の混雑（503）も、会社ごとに原因の分かる文にしている（<code>backend/llm/</code> の各社の部品と、<code>backend/api.py</code> の <code>claude_error</code>）。各社の API には残高を取る方法がないため、残高は表示しない。</p>
+  <p>API のクレジット残高が尽きると、Anthropic API は 400 で「Your credit balance is too low」を、OpenAI API は 429 で <code>insufficient_quota</code> を返す。サーバーはこれを見分けて 402 を返し、画面は「エラー：API のクレジットが足りません」と、そのプロバイダーの管理画面でチャージしてからやり直すよう案内する（エラーは <code>role="alert"</code> なので、すぐ読み上げられる。チャットの指示は入力欄に戻し、保存済みの変換結果や版はそのまま残る）。API キーがない・誤っている、利用回数の上限（429）、各社の混雑（503）も、プロバイダーごとに原因の分かる文にしている（<code>backend/llm/</code> の各社の部品と、<code>backend/api.py</code> の <code>claude_error</code>）。各社の API には残高を取る方法がないため、残高は表示しない。</p>
 
   <h3>画面での置き方</h3>
   <p>変換結果は、上から「この文書について」（料金・変換時間・版・ダウンロード）、「表示設定」（記号で囲む・元のページを横に表示する・画像の大きさ）、本文の順に並べる。料金の内訳や設定の説明は、開け閉めできる説明（<code>&lt;details&gt;</code>）で示す（マウスを載せないと見えない <code>title</code> は使わない。タッチの画面やキーボードでも読める）。チャットは横のパネルのタブで開く（元のページの画像がないときは「チャットで修正」ボタンで開き、本文の横に出す）。やりとりの欄は欄の中だけスクロールするので、キーボードでもスクロールできるようにフォーカスを受ける。本文の 1 行は、パネルがないときは目で読みやすいよう全角 46 字ほどで折り返す。</p>
@@ -347,7 +347,7 @@
   <h3>原文の言語の判定</h3>
   <p>変換の結果を保存するときに、読み上げテキストの冒頭約 2,000 字（区切りの行を除く）を LLM に渡し、本文の主な言語を答えさせる（<code>backend/language.py</code>）。答えは日本語・英語・中国語（簡体字）・中国語（繁体字）・韓国語・その他のどれか（構造化出力）。判定した言語は文書に保存し、本文の <code>lang</code> 属性と、翻訳の選択肢に使う。</p>
   <ul>
-    <li><strong>軽いモデル。</strong>変換に選んだモデルと同じ会社の安いモデルで判定（<code>backend/models.yaml</code> の <code>light: true</code>。Claude Haiku 5.5、GPT-6 Luna、Gemini 3.1 Flash-Lite）。1 回 約 0.01 円（Claude Haiku 5.5 の場合。入力 687 トークン・出力 11 トークン）。料金は変換の見積もりと文書の料金に含める。</li>
+    <li><strong>軽いモデル。</strong>変換に選んだモデルと同じ LLM プロバイダーの安いモデルで判定（<code>backend/models.yaml</code> の <code>light: true</code>。Claude Haiku 5.5、GPT-6 Luna、Gemini 3.1 Flash-Lite）。1 回 約 0.01 円（Claude Haiku 5.5 の場合。入力 687 トークン・出力 11 トークン）。料金は変換の見積もりと文書の料金に含める。</li>
     <li><strong>判定できなかったとき。</strong>判定に失敗しても変換の結果は保存し、文字の種類（かな・漢字・ハングル・ラテン文字の数）から推定。画面では「（推定）」と示す。</li>
     <li><strong>直し方。</strong>画面の「原文の言語」の「変更」で直せる（<code>PUT /api/documents/{id}/source-lang</code>。LLM は呼ばない）。</li>
   </ul>

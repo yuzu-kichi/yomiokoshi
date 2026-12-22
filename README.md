@@ -1,6 +1,6 @@
 # よみおこし（yomiokoshi）
 
-文書ファイルを、スクリーンリーダーで聞きやすいテキスト（.txt）に変換するアプリです。そのテキストから、音声ファイル（MP3）も作成できます。視覚障害や読字の困難など、文字から情報を得にくい人の情報保障を目的としています。
+文書ファイルを、スクリーンリーダーで聞きやすいテキスト（.txt）に変換するアプリです。そのテキストから、音声ファイル（MP3）も作成できます。視覚障害や読字の困難など、文字から情報を得にくい人の情報保障を目的としています。多言語への翻訳と「やさしい日本語」への書き換えにも対応し、日本語を母語としない人など、言語的マイノリティの人への情報保障にも活用できます。
 
 入力は PDF・PowerPoint・Word・Excel・HTML・画像（PNG・JPEG）。文字の読み取りに NDLOCR-Lite（国立国会図書館）、文書構造の解析と図表の説明生成に LLM（Claude・GPT・Gemini から選択）を使います。出力はテキスト形式です。
 
@@ -33,7 +33,7 @@
 ## 注意
 
 - この PC からのみアクセス可能。外部には公開されない。パスワードはなく、PC を共用している場合は、ほかのユーザーもアクセス可能
-- 読み上げテキストの生成とチャットでは、文書の中身（文字とページの画像）を、選んだモデルの会社（Anthropic・OpenAI・Google）に送信。音声ファイルの作成では、読み上げテキストを Google に送信。見積もりと文字の読み取りは PC の中だけで実行
+- 読み上げテキストの生成とチャットでは、文書の中身（文字とページの画像）を、選んだモデルの LLM プロバイダー（Anthropic・OpenAI・Google）に送信。音声ファイルの作成では、読み上げテキストを Google に送信。見積もりと文字の読み取りは PC の中だけで実行
 - 音声ファイルの作成には Google（Gemini）の API キーが必要。料金の目安は日本語 1,000 字で約 12 円
 - 画面の料金は、各社の 2026 年 12 月 19 日時点の単価（`backend/models.yaml`。Gemini は 2027 年 1 月 1 日からの単価）と、1 ドル 150 円で計算した目安。実際の請求は各社の管理画面で確認
 
@@ -44,7 +44,7 @@
 | PC | Apple シリコンの Mac、macOS 26 以降（Apple の container）。Docker Desktop でも可 |
 | CPU・メモリ | 4 コア以上、8 GB 以上。GPU は不要 |
 | ディスク | 空き 10 GB 以上（本体は約 1.6 GB） |
-| API キー | 使うモデルの会社のもの（Anthropic・OpenAI・Google のいずれか）。音声ファイルの作成には Google のキー |
+| API キー | 使う LLM プロバイダーのもの（Anthropic・OpenAI・Google のいずれか）。音声ファイルの作成には Google のキー |
 
 ## インストール
 
@@ -81,9 +81,9 @@ YOMIOKOSHI_CA_CERT=~/ca.crt bash install.sh
 - **証明書**：通信を検査するネットワークで必要。PEM 形式。`~/yomiokoshi-data/ca.crt` に保存し、次回からは指定不要。使用をやめるときはこのファイルを削除
 - **Docker 自体の設定**：`python` などのイメージの取得は Docker が行うため、[Docker のプロキシ](https://docs.docker.com/engine/daemon/proxy/)と証明書の設定も別に必要
 - **準備のときの接続先**：`docker.io`・`ghcr.io`・`deb.debian.org`・`registry.npmjs.org`・`pypi.org`・`files.pythonhosted.org`・`lab.ndl.go.jp`
-- **使うときの接続先**：`api.anthropic.com`・`api.openai.com`・`generativelanguage.googleapis.com`（使う会社のものだけ）。接続が禁止されていると、変換は不可
+- **使うときの接続先**：`api.anthropic.com`・`api.openai.com`・`generativelanguage.googleapis.com`（使うプロバイダーのものだけ）。接続が禁止されていると、変換は不可
 
-文書の中身を LLM の会社に送信するため、組織の規則で認められているかも確認してください。
+文書の中身を LLM プロバイダーに送信するため、組織の規則で認められているかも確認してください。
 
 ### 保存場所の変更
 
@@ -141,7 +141,7 @@ docker compose up -d --build
 
 ### LLM（モデル）の追加
 
-使うモデルと料金は `backend/models.yaml` に 1 つずつ書きます。対応する会社は Anthropic・OpenAI・Google の 3 つです。
+使うモデルと料金は `backend/models.yaml` に 1 つずつ書きます。対応する LLM プロバイダーは Anthropic・OpenAI・Google の 3 つです。
 
 1. 各社の公式の料金表で、100 万トークンあたりの単価（米ドル）を確認
 2. `backend/models.yaml` の `models:` に項目を追加。料金の出どころ（料金表の URL、どの条件の単価か、確認した日）をコメントで残す
@@ -165,13 +165,13 @@ docker compose up -d --build
 | `enabled` | `true` | `false` で使わない（書いたまま止めておける） |
 | `hidden` | `false` | `true` で画面の選択肢に出さない（料金の計算と、軽い用途にだけ使う） |
 | `batch` | `true` | `false` でゆっくり変換（Batch API）を使わない |
-| `light` | `false` | `true` で、その会社の軽い用途（原文の言語の判定、言語の名前の確認）に使う安いモデル。`hidden: true` と一緒に書く |
+| `light` | `false` | `true` で、そのプロバイダーの軽い用途（原文の言語の判定、言語の名前の確認）に使う安いモデル。`hidden: true` と一緒に書く |
 | `speech` | `false` | `true` で、音声ファイルの作成に使うモデル。選択肢には出ない。いちばん上のものを使用（対応は `provider: gemini` のみ） |
 
 - 既定のモデルは、使えるもの（`enabled` で `hidden` でないもの）のうち、いちばん上
-- 軽い用途には、変換やチャットに選んだモデルと同じ会社の `light` のモデルを使用。その会社に `light` のモデルがなければ、選んだモデルをそのまま使用
+- 軽い用途には、変換やチャットに選んだモデルと同じプロバイダーの `light` のモデルを使用。そのプロバイダーに `light` のモデルがなければ、選んだモデルをそのまま使用
 - 料金の単価は、画面の料金の目安と記録に使用。各社が単価を変えたら書き直す
-- 3 社以外の会社を足すには、`backend/llm/` に呼び出しのコードが必要
+- 3 社以外のプロバイダーを足すには、`backend/llm/` に呼び出しのコードが必要
 
 ### 偽の LLM（料金のかからない動作確認）
 
