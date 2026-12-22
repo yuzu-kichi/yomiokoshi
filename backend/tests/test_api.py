@@ -9,7 +9,8 @@ compose のコンテナには samples をつないでいないので、使い捨
         --entrypoint /opt/venv/bin/python yomiokoshi-backend -m unittest discover -s tests -t .
 
 データは一時フォルダに作るので、ふだんの変換結果には触らない。
-Word・PowerPoint の変換（LibreOffice）と文字の読み取り（NDLOCR-Lite）は本物を使う。
+Word・PowerPoint の変換（LibreOffice）は本物を使う。文字の読み取り（NDLOCR-Lite）は、起動に 1 回 10 秒ほど
+かかるので、samples を読むテスト（SampleTest）でだけ本物を使う。
 """
 
 import io
@@ -128,9 +129,20 @@ def make_pptx(slides: int = 2) -> bytes:
     return buf.getvalue()
 
 
+def fake_ocr(images, workdir, progress=None, offset=0) -> dict[str, list[dict]]:
+    """本物と同じ形の結果をすぐ返す。どの画像にも 1 行だけ書いてあることにする"""
+    box = [[100, 100], [100, 140], [700, 100], [700, 140]]
+    if progress:
+        progress.set_done(offset + len(images))
+    return {img.name: [{"id": 0, "boundingBox": box, "isVertical": "false", "text": "読み取った行"}] for img in images}
+
+
 class ApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        ocr = mock.patch("pipeline.run_ocr", side_effect=fake_ocr)
+        ocr.start()
+        cls.addClassCleanup(ocr.stop)
         cls.client = TestClient(api.app)
         cls.client.__enter__()
 
@@ -314,6 +326,7 @@ class ApiTest(unittest.TestCase):
         body = self.convert_ok(name="page.png", data=make_png())
         self.assertEqual(len(FAKE.calls), 1)
         self.assertTrue(any(part.get("type") == "image" for part in FAKE.calls[0]["content"]))
+        self.assertIn("読み取った行", request_text(FAKE.calls[0]))  # OCR の結果も渡す
         self.assertIn("【model-a】", body["document"]["text"])
 
     def test_convert_pptx_one_request_per_slide(self):

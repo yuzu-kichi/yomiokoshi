@@ -14,6 +14,8 @@
 #   HTTP_PROXY・HTTPS_PROXY・NO_PROXY   この環境変数があれば、組み立てと、動かすコンテナに渡す
 #   YOMIOKOSHI_CA_CERT=証明書のファイル  組織の証明書（PEM）。一度渡せば保存し、次からも使う
 #
+# 保存場所は YOMIOKOSHI_HOME=フォルダ で変えられる（絶対パス。保存しないので、起動や停止のときにも付ける）。
+#
 # Mac では Apple の container、なければ Docker を使う。
 # 変換した結果・API キー・設定は、このフォルダではなく ~/yomiokoshi-data に置く
 # （新しい版のフォルダに入れ替えても引き継ぐため）。
@@ -133,10 +135,12 @@ ask_missing_keys() {
 
 # 組み立てに使うファイルの中身から決まる番号。版が変わると番号も変わり、組み立て直しになる
 version() {
+  local sum="shasum -a 256"
+  command -v shasum >/dev/null || sum=sha256sum   # Linux には shasum がないことがある（結果は同じ）
   find Dockerfile .dockerignore backend frontend docs \
     \( -name node_modules -o -name .venv -o -name dist -o -name __pycache__ -o -name design-brief \) -prune \
     -o -type f ! -name .DS_Store ! -name '.env*' ! -name '*.pyc' ! -name '*.tsbuildinfo' -print0 \
-    | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-12
+    | LC_ALL=C sort -z | xargs -0 $sum | $sum | cut -c1-12
 }
 
 # --- どちらのしくみを使うか ---
@@ -236,6 +240,34 @@ explain_failure() {
   say "くわしくは、README の「企業や学校のネットワーク」を見てください。"
 }
 
+# --- 保存場所 ---
+# ホームが NFS で root_squash が有効だと、root で動く Docker が保存場所に入れず、起動に失敗する。
+# 設定によっては動くので、組み立ての前に知らせるだけにする
+advise_home() {
+  say "次のように、このサーバーのディスクにあるフォルダを保存場所に指定してください。"
+  say "  YOMIOKOSHI_HOME=/フォルダの場所/yomiokoshi-data bash install.sh"
+  say "くわしくは、README の「保存場所の変更」を見てください。"
+}
+warn_nfs() {
+  [ "$ENGINE" = docker ] || return 0
+  # GNU の stat だけ（Mac の stat は書き方が違い、失敗するので何も出ない）
+  case "$(stat -f -c %T "$HOME_DIR" 2>/dev/null)" in
+    nfs*)
+      say "注意：保存場所（${HOME_DIR}）は、ネットワーク上のディスク（NFS）です。"
+      say "Docker がフォルダに入れず、組み立てのあとの起動に失敗することがあります。"
+      say "失敗したときは、保存場所の変更が必要です。すぐに変えるときは、Ctrl-C で中止できます。"
+      advise_home
+      say "" ;;
+  esac
+}
+explain_mount_failure() {
+  [ "$ENGINE" = docker ] && grep -qi 'mount source path' "$LOG" && grep -qi 'permission denied' "$LOG" || return 0
+  say ""
+  say "Docker が保存場所（${HOME_DIR}）に入れず、起動できませんでした。"
+  say "ホームのフォルダがネットワーク上のディスク（NFS）にあると、起こることがあります。"
+  advise_home
+}
+
 # 組み立ての記録から、いまの工程を調べて STEP と STEP_NAME に入れる（Dockerfile の順番に合わせる）
 # 大きさは 2026 年 12 月に組み立てたときのもの（版によって少し変わる）
 STEPS=5
@@ -309,7 +341,7 @@ launch() {
   for v in ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; do set -- "$@" -e "$v"; done
   if [ "$ENGINE" = docker ] && [ -s "$CA_FILE" ]; then make_ca_bundle; set -- "$@" -e SSL_CERT_FILE=/yomiokoshi-data/ca-bundle.crt; fi
   if [ "$ENGINE" = container ]; then set -- container "$@" -m 4G; else set -- docker "$@" --restart unless-stopped; fi
-  "$@" "$IMAGE" >> "$LOG" 2>&1 || die "起動できませんでした。くわしい記録：$LOG"
+  "$@" "$IMAGE" >> "$LOG" 2>&1 || { explain_mount_failure; die "起動できませんでした。くわしい記録：$LOG"; }
   URL=http://localhost:$port/
   for _ in $(seq 60); do
     curl -sf --noproxy '*' -m 2 "${URL}api/health" >/dev/null 2>&1 && break   # 自分の中への確認なので、プロキシを通さない
@@ -412,7 +444,10 @@ uninstall() {
 
 usage() { die "使い方：bash install.sh（準備）、--start（起動）、--stop（止める）、--key（API キーを入れ直す）、--uninstall（取り除く）。ポートを変えるときは --port 番号 を付けます。"; }
 
-port_in_use() { nc -z 127.0.0.1 "$1" >/dev/null 2>&1; }
+port_in_use() {
+  if command -v nc >/dev/null; then nc -z 127.0.0.1 "$1" >/dev/null 2>&1
+  else (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; fi
+}
 
 MODE= PORT=
 while [ $# -gt 0 ]; do
@@ -423,6 +458,7 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
+case "$HOME_DIR" in /*) ;; *) die "YOMIOKOSHI_HOME は / で始まる場所を指定してください：${HOME_DIR}" ;; esac
 # 取り除くときは、保存場所を作り直さない
 if [ "$MODE" = --uninstall ]; then [ -z "$PORT" ] || usage; uninstall; exit 0; fi
 (umask 077; mkdir -p "$HOME_DIR") && : > "$LOG" || die "保存場所を作れませんでした：${HOME_DIR}"
@@ -443,14 +479,17 @@ if [ "$ENGINE" = docker ] && [ "$MODE" != --stop ]; then use_proxy; save_ca; fi
 [ "$ENGINE" = docker ] || [ -z "${YOMIOKOSHI_CA_CERT:-}" ] || die "YOMIOKOSHI_CA_CERT は Docker で使うときだけ指定できます。"
 setup() {
   say "よみおこしの準備を始めます（使うしくみ：${ENGINE}）。"
+  warn_nfs
   ask_missing_keys
   start_engine; build; make_launchers; launch
   # ダブルクリックで使うファイルは Mac だけ
   if [ "$(uname -s)" != Darwin ]; then
     say "次からは、このフォルダで次のコマンドを使えます。"
-    say "  起動する：bash install.sh --start"
-    say "  止める：bash install.sh --stop"
-    say "  取り除く：bash install.sh --uninstall"
+    local with=""
+    [ -z "${YOMIOKOSHI_HOME:-}" ] || with="YOMIOKOSHI_HOME=\"$HOME_DIR\" "
+    say "  起動する：${with}bash install.sh --start"
+    say "  止める：${with}bash install.sh --stop"
+    say "  取り除く：${with}bash install.sh --uninstall"
     return
   fi
   say "次からは、このフォルダのファイルをダブルクリックして使えます。"
