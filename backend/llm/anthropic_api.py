@@ -81,7 +81,7 @@ def _system(system: str):
     if not system:
         return anthropic.NOT_GIVEN
     # 指示文（system）は毎回同じなのでキャッシュする。ページごとに呼ぶ変換では、
-    # 2 回目以降の指示文の入力が 1/20 の料金になる（Sonnet 5.5 は 512 トークン以上でキャッシュされる）。
+    # 2 回目以降の指示文の入力が 1/20 の料金になる（512 トークン以上でキャッシュされる）。
     return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
 
 
@@ -114,6 +114,8 @@ def call(model: str, system: str, content: list[dict], name: str, usage: Usage, 
     _add_usage(usage, response.model, response.usage)
     if response.stop_reason == "refusal":
         raise LLMError(f"{name}: Claude が応答を断りました")
+    if response.stop_reason == "schema_enforcement_failed":  # output_format の形で書けなかった（Sonnet 5.6 から）
+        raise LLMError(f"{name}: Claude が決められた形で答えられませんでした。もう一度試してください。")
     if response.stop_reason == "max_tokens":
         print(f"警告: {name} の出力が上限で途切れました", file=sys.stderr)
     u = response.usage

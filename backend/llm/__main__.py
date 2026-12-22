@@ -3,7 +3,7 @@
     python -m llm --list
     python -m llm --check-key
     python -m llm --system 指示.txt --image page.png "このページを読み上げ用の文章にしてください"
-    python -m llm --model claude-sonnet-5-5 --system "短く答えてください" "こんにちは"
+    python -m llm --model claude-sonnet-5-6 --system "短く答えてください" "こんにちは"
 
 応答は標準出力に、使ったトークンと料金は標準エラーに出す。
 """

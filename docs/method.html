@@ -101,7 +101,7 @@
     <li><strong>PDF への統一</strong>PowerPoint・Word は LibreOffice（ヘッドレス）で PDF に変換。画像はそのまま 1 ページとして扱う形。</li>
     <li><strong>ページごとの画像化</strong>pypdfium2 で 200 dpi の画像に変換。同時に、PDF に埋め込まれた文字データ（テキスト層）も取り出し。</li>
     <li><strong>OCR でレイアウトと文字の読み取り</strong>国立国会図書館の NDLOCR-Lite で、レイアウトを認識し、行ごとの文字・座標・縦書きか横書きか・読む順番を取得。</li>
-    <li><strong>LLM で再構成</strong>ページ画像と、上の文字情報をまとめて LLM（既定は Claude Sonnet 5.5。<a href="#cost">10 章</a>）に渡し、読む順番・見出し・表の文章化・図の説明の組み立てを依頼。ページは 4 つずつ並行処理。</li>
+    <li><strong>LLM で再構成</strong>ページ画像と、上の文字情報をまとめて LLM（既定は Claude Sonnet 5.6。<a href="#cost">10 章</a>）に渡し、読む順番・見出し・表の文章化・図の説明の組み立てを依頼。ページは 4 つずつ並行処理。</li>
     <li><strong>区切りを付けて結合</strong>各ページの先頭に「3ページ目（全10ページ）」「5枚目（全12枚）」の行を付けて 1 つのテキストに結合。</li>
   </ol>
 
@@ -417,9 +417,9 @@
 
 <section aria-labelledby="cost">
   <h2 id="cost">10. 料金の計算</h2>
-  <p>モデルは、画面の設定（歯車）で Claude Sonnet 5.5（既定）、GPT-6.2 Sol、Gemini 3.8 Flash から選ぶ。選んだモデルは、読み上げテキストの生成・チャット・翻訳で使う。Claude Sonnet 5.5 で安全上の理由で応答が断られたときは、サーバー側のフォールバック機能で別モデルが応答することがあり、その場合は応答したモデルの料金で計算する。100 万トークンあたりの料金は次のとおり（Claude と GPT は2026年12月19日時点、Gemini は2027年1月1日からの単価）。</p>
+  <p>モデルは、画面の設定（歯車）で Claude Sonnet 5.6（既定）、GPT-6.2 Sol、Gemini 3.8 Flash から選ぶ。選んだモデルは、読み上げテキストの生成・チャット・翻訳で使う。Claude Sonnet 5.6 で安全上の理由で応答が断られたときは、サーバー側のフォールバック機能で別モデルが応答することがあり、その場合は応答したモデルの料金で計算する。100 万トークンあたりの料金は次のとおり（Claude と GPT は2026年12月19日時点、Gemini は2027年1月1日からの単価）。</p>
   <table>
-    <thead><tr><th scope="col">項目</th><th scope="col">Claude Sonnet 5.5</th><th scope="col">GPT-6.2 Sol</th><th scope="col">Gemini 3.8 Flash</th></tr></thead>
+    <thead><tr><th scope="col">項目</th><th scope="col">Claude Sonnet 5.6</th><th scope="col">GPT-6.2 Sol</th><th scope="col">Gemini 3.8 Flash</th></tr></thead>
     <tbody>
       <tr><th scope="row">入力</th><td>2.00 ドル</td><td>2.00 ドル</td><td>1.50 ドル</td></tr>
       <tr><th scope="row">出力（思考を含む）</th><td>10.00 ドル</td><td>10.00 ドル</td><td>7.50 ドル</td></tr>
