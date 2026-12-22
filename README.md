@@ -68,6 +68,23 @@ bash install.sh
 3. システム設定 →「プライバシーとセキュリティ」で「このまま開く」
 4. 準備が始まる。準備の後は、この警告は出ない
 
+### 企業や学校のネットワーク
+
+プロキシや独自の証明書を使うネットワークでは、次の設定が必要です（Docker のみ対応）。アドレスと証明書は、ネットワークの管理者に確認してください。
+
+```sh
+export HTTP_PROXY=http://proxy.example.com:8080 HTTPS_PROXY=http://proxy.example.com:8080
+YOMIOKOSHI_CA_CERT=~/ca.crt bash install.sh
+```
+
+- **プロキシ**：`HTTP_PROXY`・`HTTPS_PROXY`・`NO_PROXY` を、組み立てと起動後のコンテナの両方に使用。保存しないので、`--start` のときにも必要。`localhost` のプロキシにはコンテナから届かないため、対象外
+- **証明書**：通信を検査するネットワークで必要。PEM 形式。`~/yomiokoshi-data/ca.crt` に保存し、次回からは指定不要。使用をやめるときはこのファイルを削除
+- **Docker 自体の設定**：`python` などのイメージの取得は Docker が行うため、[Docker のプロキシ](https://docs.docker.com/engine/daemon/proxy/)と証明書の設定も別に必要
+- **準備のときの接続先**：`docker.io`・`ghcr.io`・`deb.debian.org`・`registry.npmjs.org`・`pypi.org`・`files.pythonhosted.org`・`lab.ndl.go.jp`
+- **使うときの接続先**：`api.anthropic.com`・`api.openai.com`・`generativelanguage.googleapis.com`（使う会社のものだけ）。接続が禁止されていると、変換は不可
+
+文書の中身を LLM の会社に送信するため、組織の規則で認められているかも確認してください。
+
 ## 使い方
 
 | 操作 | 方法 |

@@ -10,6 +10,10 @@
 #   --port 番号 を付けると、画面を開くポートを変えられる（例：bash install.sh --port 8080）。
 #   番号は保存し、次からも使う。決めなければ 5180（使われていれば次の空いている番号）。
 #
+# 企業や学校など、プロキシや独自の証明書を使うネットワークのとき（Docker のみ。README の「企業や学校のネットワーク」）：
+#   HTTP_PROXY・HTTPS_PROXY・NO_PROXY   この環境変数があれば、組み立てと、動かすコンテナに渡す
+#   YOMIOKOSHI_CA_CERT=証明書のファイル  組織の証明書（PEM）。一度渡せば保存し、次からも使う
+#
 # Mac では Apple の container、なければ Docker を使う。
 # 変換した結果・API キー・設定は、このフォルダではなく ~/yomiokoshi-data に置く
 # （新しい版のフォルダに入れ替えても引き継ぐため）。
@@ -20,6 +24,8 @@ NAME=yomiokoshi-app
 HOME_DIR=${YOMIOKOSHI_HOME:-$HOME/yomiokoshi-data}
 ENV_FILE=$HOME_DIR/.env
 LOG=$HOME_DIR/install.log
+CA_FILE=$HOME_DIR/ca.crt            # 組織の証明書（渡されたときだけある）
+CA_BUNDLE=$HOME_DIR/ca-bundle.crt   # 一般の証明書に、組織の証明書を足したもの
 LAUNCHER=よみあげの開始.command
 STOPPER=よみあげの停止.command
 UNINSTALLER=よみあげのアンインストール.command
@@ -165,25 +171,93 @@ start_engine() {
     || die "container を起動できませんでした。くわしい記録：$LOG"
 }
 
+# --- プロキシと、組織の証明書 ---
+# プロキシは環境変数から取る。大文字と小文字の片方しか見ない部品があるので（apt は小文字だけ）、両方の名前で渡す。
+# 値はパスワードを含むことがあるので、画面にもコマンドの引数にも出さず、名前だけを渡して環境変数から引き継がせる
+PROXY_NAMES=()
+use_proxy() {
+  local upper lower value
+  for upper in HTTP_PROXY HTTPS_PROXY; do
+    lower=$(printf '%s' "$upper" | tr '[:upper:]' '[:lower:]')
+    value=${!lower:-${!upper:-}}
+    [ -n "$value" ] || continue
+    # このパソコンの中だけのプロキシには、コンテナから届かない。渡すと、直接つながる場合まで失敗する
+    if [[ $value =~ ^([a-zA-Z0-9]+://)?([^@/]*@)?(localhost|127\.[0-9.]+|\[::1\])(:|/|$) ]]; then
+      say "${upper} はこのパソコンの中だけのアドレスなので、コンテナには渡しません。"
+      continue
+    fi
+    export "$upper=$value" "$lower=$value"
+    PROXY_NAMES+=("$upper" "$lower")
+  done
+  [ ${#PROXY_NAMES[@]} -gt 0 ] || return 0
+  value=${no_proxy:-${NO_PROXY:-}}
+  if [ -n "$value" ]; then export NO_PROXY="$value" no_proxy="$value"; PROXY_NAMES+=(NO_PROXY no_proxy); fi
+  say "プロキシの設定を使います（環境変数 HTTP_PROXY・HTTPS_PROXY）。"
+}
+save_ca() {
+  local from=${YOMIOKOSHI_CA_CERT:-}
+  [ -n "$from" ] || return 0
+  [ -r "$from" ] || die "証明書のファイルを読めません：${from}"
+  grep -q 'PRIVATE KEY' "$from" && die "秘密鍵が入っています。証明書だけのファイルを指定してください：${from}"
+  grep -q 'BEGIN CERTIFICATE' "$from" \
+    || die "証明書の形式が違います（PEM 形式のファイルが必要です）。変換の例：openssl x509 -inform der -in 元のファイル -out ca.crt"
+  # 改行で終わっていないと、つないだときに次の証明書とくっつくので、改行を足す
+  if ! [ "$from" -ef "$CA_FILE" ]; then { tr -d '\r' < "$from"; echo; } > "$CA_FILE" || die "証明書を保存できませんでした。"; fi
+  say "組織の証明書を使います（${CA_FILE} に保存しました）。"
+}
+# 動かすコンテナで使う証明書。一般の証明書はイメージの中のものを使う
+make_ca_bundle() {
+  docker run --rm --entrypoint cat "$IMAGE" /etc/ssl/certs/ca-certificates.crt > "$CA_BUNDLE.tmp" 2>> "$LOG" \
+    && grep -q 'BEGIN CERTIFICATE' "$CA_BUNDLE.tmp" && cat "$CA_FILE" >> "$CA_BUNDLE.tmp" && mv -f "$CA_BUNDLE.tmp" "$CA_BUNDLE" \
+    || die "証明書を準備できませんでした。くわしい記録：$LOG"
+}
+# 組み立てに失敗したとき、ネットワークが原因らしければ、対処を出す
+explain_failure() {
+  [ "$ENGINE" = docker ] || return 0
+  if grep -qiE 'certificate.?verify.?failed|self.signed.certificate|unable to (get local issuer|verify the first)|UnknownIssuer|invalid peer certificate|x509:' "$LOG"; then
+    say ""
+    say "証明書を確かめられず、ダウンロードできませんでした。"
+    say "企業や学校のネットワークでは、組織の証明書が必要なことがあります。"
+    say "ネットワークの管理者から証明書のファイルを受け取り、次のように実行してください。"
+    say "  YOMIOKOSHI_CA_CERT=証明書のファイル bash install.sh"
+  elif grep -qiE 'unable to connect|could not connect|connection (timed out|refused)|temporary failure|could not resolve|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|i/o timeout|proxy authentication|dns error|no such host' "$LOG"; then
+    say ""
+    say "インターネットに接続できず、ダウンロードできませんでした。"
+    say "企業や学校のネットワークでは、プロキシの設定が必要なことがあります。"
+    say "ネットワークの管理者にアドレスを確認し、次のように実行してください。"
+    say "  export HTTP_PROXY=http://アドレス:ポート HTTPS_PROXY=http://アドレス:ポート"
+    say "  bash install.sh"
+  else
+    return 0
+  fi
+  if grep -qiE 'failed to resolve source metadata|failed to do request|failed to pull|error pulling' "$LOG"; then
+    say "もとになる部品（python・node・uv）の取得で失敗しています。Docker 自体にも、プロキシと証明書の設定が必要です。"
+  fi
+  say "くわしくは、README の「企業や学校のネットワーク」を見てください。"
+}
+
 # 組み立ての記録から、いまの工程を調べて STEP と STEP_NAME に入れる（Dockerfile の順番に合わせる）
 # 大きさは 2026 年 12 月に組み立てたときのもの（版によって少し変わる）
 STEPS=5
 find_step() {
   STEP=1 STEP_NAME="もとになる部品：Python 3.12（約 45 MB）、Node.js 22（約 80 MB、画面を作るのに使うだけ）、uv（約 20 MB）"
   if grep -qE '^#[0-9]+ .*RUN apt-get' "$LOG"; then STEP=2 STEP_NAME="LibreOffice（Word・PowerPoint を PDF にする）と日本語のフォント Noto CJK（約 190 MB、Debian から）"; fi
-  if grep -qE '^#[0-9]+ .*RUN uv sync' "$LOG"; then STEP=3 STEP_NAME="Python の部品 68 個（約 100 MB、PyPI から。Claude を呼ぶ部品、文字の読み取りの NDLOCR-Lite、OpenCV など）"; fi
-  if grep -qE '^#[0-9]+ .*RUN XDG_CACHE_HOME' "$LOG"; then STEP=4 STEP_NAME="文字の読み取りのモデル（約 150 MB、国立国会図書館の lab.ndl.go.jp から。中身が正しいか照合します）"; fi
+  if grep -qE '^#[0-9]+ .*RUN .*uv sync' "$LOG"; then STEP=3 STEP_NAME="Python の部品 68 個（約 100 MB、PyPI から。Claude を呼ぶ部品、文字の読み取りの NDLOCR-Lite、OpenCV など）"; fi
+  if grep -qE '^#[0-9]+ .*RUN .*XDG_CACHE_HOME' "$LOG"; then STEP=4 STEP_NAME="文字の読み取りのモデル（約 150 MB、国立国会図書館の lab.ndl.go.jp から。中身が正しいか照合します）"; fi
   if grep -qE '^#[0-9]+ .*(COPY --from=frontend|exporting)' "$LOG"; then STEP=5 STEP_NAME="仕上げ"; fi
 }
 
 build() {
-  local pid started=$SECONDS next=60 shown=0
+  local pid started=$SECONDS next=60 shown=0 v
   say "よみおこしを組み立てます。"
   say "このパソコンの中に、よみおこし専用の小さな Linux の環境（コンテナ）を作り、"
   say "次のものをインターネットからダウンロードして入れます。合わせて約 600 MB です。"
   say "初回は 2〜10 分ほどかかります（ネットの速さで変わります）。組み立てたあとの大きさは約 700 MB です。"
-  if [ "$ENGINE" = container ]; then container build --progress plain -m 4G -t "$IMAGE" . >> "$LOG" 2>&1 &
-  else docker build --progress plain -t "$IMAGE" . >> "$LOG" 2>&1 & fi
+  set -- build --progress plain -t "$IMAGE"
+  if [ "$ENGINE" = container ]; then set -- "$@" -m 4G; fi
+  for v in ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; do set -- "$@" --build-arg "$v"; done
+  if [ "$ENGINE" = docker ] && [ -s "$CA_FILE" ]; then set -- "$@" --secret "id=ca,src=$CA_FILE"; fi
+  "$ENGINE" "$@" . >> "$LOG" 2>&1 &
   pid=$!
   trap 'kill $pid 2>/dev/null; say ""; die "中止しました。"' INT TERM
   while kill -0 "$pid" 2>/dev/null; do
@@ -192,7 +266,7 @@ build() {
     if [ "$STEP" -gt "$shown" ]; then say "  ${STEP}/${STEPS} ${STEP_NAME}"; shown=$STEP; fi
     if [ $((SECONDS - started)) -ge $next ]; then say "  続いています（$((next / 60)) 分たちました）"; next=$((next + 60)); fi
   done
-  wait "$pid" || die "組み立てに失敗しました。くわしい記録：$LOG"
+  wait "$pid" || { explain_failure; die "組み立てに失敗しました。くわしい記録：$LOG"; }
   trap - INT TERM
   # 組み立て用のコンテナは残り続けてメモリを使うので止める
   [ "$ENGINE" = container ] && container builder stop >> "$LOG" 2>&1
@@ -218,7 +292,7 @@ remove() {
 }
 
 launch() {
-  local port bind first
+  local port bind first v
   remove
   bind=$(get_env YOMIOKOSHI_FRONTEND_BIND); bind=${bind:-127.0.0.1}
   port=$(get_env YOMIOKOSHI_FRONTEND_PORT); port=${port:-5180}; first=$port
@@ -232,14 +306,16 @@ launch() {
   # 画面の設定から API キーを入れ直せるように、.env のあるフォルダも渡す（書き換えるのは .env のキーの行だけ）
   set -- run -d --name "$NAME" -p "$bind:$port:8000" --env-file "$ENV_FILE" -v "$HOME_DIR/data:/data" \
     -v "$HOME_DIR:/yomiokoshi-data" -e YOMIOKOSHI_ENV_FILE=/yomiokoshi-data/.env
+  for v in ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; do set -- "$@" -e "$v"; done
+  if [ "$ENGINE" = docker ] && [ -s "$CA_FILE" ]; then make_ca_bundle; set -- "$@" -e SSL_CERT_FILE=/yomiokoshi-data/ca-bundle.crt; fi
   if [ "$ENGINE" = container ]; then set -- container "$@" -m 4G; else set -- docker "$@" --restart unless-stopped; fi
   "$@" "$IMAGE" >> "$LOG" 2>&1 || die "起動できませんでした。くわしい記録：$LOG"
   URL=http://localhost:$port/
   for _ in $(seq 60); do
-    curl -sf -m 2 "${URL}api/health" >/dev/null 2>&1 && break
+    curl -sf --noproxy '*' -m 2 "${URL}api/health" >/dev/null 2>&1 && break   # 自分の中への確認なので、プロキシを通さない
     sleep 1
   done
-  curl -sf -m 2 "${URL}api/health" >/dev/null 2>&1 || die "起動しましたが、応答がありません。記録は $ENGINE logs $NAME で見られます。"
+  curl -sf --noproxy '*' -m 2 "${URL}api/health" >/dev/null 2>&1 || die "起動しましたが、応答がありません。記録は $ENGINE logs $NAME で見られます。"
   forget_old_image
   say ""
   say "よみおこしが使えるようになりました：$URL"
@@ -362,10 +438,21 @@ if [ -n "$PORT" ]; then
   fi
 fi
 choose_engine
+# プロキシと組織の証明書に対応するのは Docker だけ
+if [ "$ENGINE" = docker ] && [ "$MODE" != --stop ]; then use_proxy; save_ca; fi
+[ "$ENGINE" = docker ] || [ -z "${YOMIOKOSHI_CA_CERT:-}" ] || die "YOMIOKOSHI_CA_CERT は Docker で使うときだけ指定できます。"
 setup() {
   say "よみおこしの準備を始めます（使うしくみ：${ENGINE}）。"
   ask_missing_keys
   start_engine; build; make_launchers; launch
+  # ダブルクリックで使うファイルは Mac だけ
+  if [ "$(uname -s)" != Darwin ]; then
+    say "次からは、このフォルダで次のコマンドを使えます。"
+    say "  起動する：bash install.sh --start"
+    say "  止める：bash install.sh --stop"
+    say "  取り除く：bash install.sh --uninstall"
+    return
+  fi
   say "次からは、このフォルダのファイルをダブルクリックして使えます。"
   say "  起動する：${LAUNCHER}"
   say "  止める：${STOPPER}"
