@@ -317,6 +317,20 @@ forget_old_image() {
   printf '%s\n' "$IMAGE" > "$record"
 }
 
+# Linux の Docker では、コンテナを使う人のユーザー番号で動かす。root で動かすと、保存場所のファイルの持ち主が
+# root になり、本人が消せなくなるため。Mac と、root を使わない Docker（rootless）では、もともと本人のものになる。
+# そこで番号を変えると、かえって読み書きできなくなるので、そのまま動かす
+run_as_user() {
+  [ "$ENGINE" = docker ] && [ "$(uname -s)" = Linux ] \
+    && ! docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -qE 'rootless|userns'
+}
+# 前の版が root で作ったファイルがあれば、持ち主を本人に直す
+fix_owner() {
+  local image=$1
+  [ -d "$HOME_DIR" ] && run_as_user && [ -n "$(find "$HOME_DIR" ! -user "$(id -u)" -print 2>/dev/null | head -1)" ] || return 0
+  docker run --rm --user 0:0 -v "$HOME_DIR:/target" --entrypoint chown "$image" -R -h "$(id -u):$(id -g)" /target >> "$LOG" 2>&1
+}
+
 remove() {
   if [ "$ENGINE" = container ]; then container delete --force "$NAME" >/dev/null 2>&1
   else docker rm -f "$NAME" >/dev/null 2>&1; fi
@@ -338,6 +352,10 @@ launch() {
   # 画面の設定から API キーを入れ直せるように、.env のあるフォルダも渡す（書き換えるのは .env のキーの行だけ）
   set -- run -d --name "$NAME" -p "$bind:$port:8000" --env-file "$ENV_FILE" -v "$HOME_DIR/data:/data" \
     -v "$HOME_DIR:/yomiokoshi-data" -e YOMIOKOSHI_ENV_FILE=/yomiokoshi-data/.env
+  if run_as_user; then
+    fix_owner "$IMAGE" || { explain_mount_failure; die "保存場所のファイルの持ち主を直せませんでした。くわしい記録：$LOG"; }
+    set -- "$@" --user "$(id -u):$(id -g)" -e HOME=/tmp
+  fi
   for v in ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; do set -- "$@" -e "$v"; done
   if [ "$ENGINE" = docker ] && [ -s "$CA_FILE" ]; then make_ca_bundle; set -- "$@" -e SSL_CERT_FILE=/yomiokoshi-data/ca-bundle.crt; fi
   if [ "$ENGINE" = container ]; then set -- container "$@" -m 4G; else set -- docker "$@" --restart unless-stopped; fi
@@ -402,6 +420,7 @@ uninstall() {
     ENGINE=$e
     remove
     for img in $(our_images); do
+      LOG=/dev/null fix_owner "$img"   # このあと保存場所を本人の権限で消せるように
       "$ENGINE" image rm "$img" >/dev/null 2>&1 && say "  消しました：${img}（${ENGINE}）"
     done
     # container が組み立てに使う仮想マシン（buildkit）と、その中のキャッシュ（数 GB）も消す。

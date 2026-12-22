@@ -45,10 +45,13 @@ RUN --mount=type=secret,id=ca \
 RUN --mount=type=secret,id=ca \
     if [ -s /run/secrets/ca ]; then cat /etc/ssl/certs/ca-certificates.crt /run/secrets/ca > /tmp/ca.crt; export SSL_CERT_FILE=/tmp/ca.crt; fi; \
     XDG_CACHE_HOME=/tmp/ndlocr python -c "import ocr, shutil, model_download as m; from pathlib import Path; d = Path(ocr.__file__).parent / 'model'; d.mkdir(exist_ok=True); [shutil.move(m.get_model_path(f, h, d), d / f) for f, h in m.MODELS.values()]" \
+    && chmod a+r /opt/venv/lib/python*/site-packages/model/* \
     && rm -rf /tmp/ndlocr /tmp/ca.crt
 
 COPY backend/ ./
 COPY --from=frontend /src/frontend/dist /static
+# install.sh は、Linux では使う人のユーザー番号で動かす。元のファイルの権限によらず、root 以外でも読めるようにする
+RUN chmod -R a+rX /app /static
 
 EXPOSE 8000
 CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]

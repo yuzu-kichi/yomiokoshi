@@ -191,6 +191,7 @@ docker compose up -d --build
 ## データの置き場所
 
 `~/yomiokoshi-data` です（開発用の起動ではリポジトリの `data/`）。「よみおこし」のフォルダを消しても残ります。
+Linux の Docker では、コンテナを実行した人のユーザー権限で動かすため、ファイルの持ち主もその人になります。
 
 - `.env`：API キーなどの設定
 - `data/yomiokoshi.sqlite3`：変換結果・版・チャット・元のページの画像
