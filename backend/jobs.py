@@ -350,7 +350,7 @@ def run_now_job(job_id: str, progress: Progress) -> int | None:
     ERRORS.pop(job_id, None)
     try:
         if not (job_dir / "plan.json").exists():
-            store.update_job(job_id, status="preparing")
+            store.advance_job(job_id, status="preparing")  # 始める前に取り消されていれば、そのまま
             if "translate" in job["options"]:
                 plan = translation_plan(job["options"]["translate"])
             elif "speech" in job["options"]:
@@ -369,8 +369,7 @@ def run_now_job(job_id: str, progress: Progress) -> int | None:
         (job_dir / "results").mkdir(exist_ok=True)
         n = len(plan.requests)
         done = sum(r is not None for r in results(job_dir, n))
-        if not canceling(job_id):
-            store.update_job(job_id, status="running", total=n, done=done)
+        store.advance_job(job_id, status="running", total=n, done=done)
         if plan.kind == "translate":
             progress.start(translate.STAGE_TRANSLATE, n, "区切り")
         elif plan.kind == "speech":
@@ -426,8 +425,7 @@ def run_now_job(job_id: str, progress: Progress) -> int | None:
                 state["running"] -= 1
                 state["spent"] += usage.usd
                 state["recent"] = (state["recent"] + [usage.usd])[-RECENT_PAGES:]
-                if not canceling(job_id):
-                    store.update_job(job_id, done=progress.snapshot()["done"])
+                store.advance_job(job_id, done=progress.snapshot()["done"])
 
         pending = [i for i in range(n) if not result_path(job_dir, i).exists()]
         failure: Exception | None = None

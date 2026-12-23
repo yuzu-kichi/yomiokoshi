@@ -325,7 +325,7 @@ export const getConfig = () => request<Config>("/api/config");
 
 /** API キーが使えるか（料金はかからない。クレジットの残高までは分からない） */
 export type KeyStatus = "ok" | "missing" | "invalid" | "unknown";
-/** 会社ごとの API キーの状態（キーそのものは返ってこない）。in_use は、いま変換に使う会社か */
+/** 会社ごとの API キーの状態（キーそのものは返ってこない）。in_use は、既定のモデルの会社か */
 export interface ProviderKey {
   provider: string;
   label: string;

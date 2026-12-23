@@ -596,6 +596,17 @@ class ApiTest(unittest.TestCase):
             self.assertIsNone(self.wait_job("job-cancel-early"))
         self.assertEqual(FAKE.calls, [])
 
+    def test_cancel_before_the_job_starts_is_kept(self):
+        # 仕事のスレッドが動き出す前に取り消しが届いても、上書きしない（無視して変換すると料金がかかる）
+        gate = threading.Event()
+        real_run = jobs.run_now_job
+        with mock.patch.object(jobs, "run_now_job", side_effect=lambda *a: gate.wait(5) and real_run(*a)):
+            self.start("job-cancel-first")
+            self.client.delete("/api/jobs/job-cancel-first")
+            gate.set()
+            self.assertIsNone(self.wait_job("job-cancel-first"))
+        self.assertEqual(FAKE.calls, [])
+
     def test_passing_failures_are_retried(self):
         FAKE.fail = llm.UnavailableError("混み合っています")
         with mock.patch.object(jobs, "RETRY_WAITS", (0, 0)):

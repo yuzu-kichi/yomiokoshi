@@ -70,6 +70,7 @@ import {
 } from "./format";
 import { PAGED_SUFFIXES, useElapsed, useEstimate, useProgress, useTheme, useThumbnail } from "./hooks";
 import HistoryList from "./HistoryList";
+import { keyCard } from "./keyCard";
 import JobsList, { type FinishedJob } from "./JobsList";
 import PagePanel from "./PagePanel";
 import ProgressView from "./ProgressView";
@@ -363,24 +364,6 @@ function ErrorCard({ error }: { error: AppError }) {
   );
 }
 
-// 変換に使う会社の API キーが使えないときの案内（いまは Anthropic）
-const KEY_PROBLEMS: Record<Exclude<KeyStatus, "ok">, { title: string; message: string; hint: string }> = {
-  missing: {
-    title: "API キー未設定",
-    message: "このままでは変換できません。",
-    hint: "よみおこしのフォルダで bash install.sh --key を実行して、キーを入れてください。",
-  },
-  invalid: {
-    title: "API キー無効",
-    message: "キーが正しくないか、Claude Console で消されています。",
-    hint: "Claude Console でキーを確かめてから、よみおこしのフォルダで bash install.sh --key を実行して、入れ直してください。",
-  },
-  unknown: {
-    title: "API キー確認不可",
-    message: "インターネットにつながっていないか、Anthropic が一時的に使えないようです。",
-    hint: "つながってから「再確認」を押してください。",
-  },
-};
 // API キーの頭の文字。先頭のものを入力欄の見本に出す。合わないときは注意を出すだけで、保存はできる
 const KEY_PREFIXES: Record<string, string[]> = { anthropic: ["sk-ant-"], openai: ["sk-"], gemini: ["AQ.", "AIza"] };
 /** 入力中のキーの頭の文字が、いつもの形と違うか（打ち始めは見ない） */
@@ -649,7 +632,6 @@ export default function App() {
       setKeyEdit({ provider: target, value, saving: false, error: errorMessage(err) || "保存できませんでした。" });
     }
   }
-  // 変換に使う会社のキーに問題があれば、その状態（案内のカードを出す）
   /** そのモデルの会社の API キーの状態（確かめる前・確かめられなかったときは undefined） */
   function keyStatus(m: ModelInfo): KeyStatus | undefined {
     return Array.isArray(keys) ? keys.find((x) => x.provider === m.provider)?.status : undefined;
@@ -749,11 +731,19 @@ export default function App() {
     setSettingsOpen(open);
     if (!open) settingsButtonRef.current?.focus();
   }
-  // 開いたら、いま選んでいるモデルのラジオボタンへ。外をクリックしたら閉じる
+  /** 設定を開いて、API キーの欄の、その会社の「登録」ボタンへ移る */
+  function openKeySettings(target: string) {
+    openSettings(true);
+    requestAnimationFrame(() => document.getElementById(`key-change-${target}`)?.focus());
+  }
+  // 開いたら、いま選んでいるモデルのラジオボタンへ（キーがなくて選べないときは、次に操作できるものへ）。外をクリックしたら閉じる
   useEffect(() => {
     if (!settingsOpen) return;
     const panel = settingsPanelRef.current;
-    (panel?.querySelector<HTMLElement>("input:checked") ?? panel?.querySelector<HTMLElement>("input, button"))?.focus();
+    (
+      panel?.querySelector<HTMLElement>("input:checked:enabled") ??
+      panel?.querySelector<HTMLElement>("input:enabled, button:enabled")
+    )?.focus();
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;
       if (!settingsPanelRef.current?.contains(t) && !settingsButtonRef.current?.contains(t)) setSettingsOpen(false);
@@ -776,9 +766,7 @@ export default function App() {
   }
   /** 見積もりを、選んでいるモデルの料金にする */
   const withModel = (e: Estimate): Estimate => ({ ...e, ...(convertModel ? e.by_model?.[convertModel.id] : undefined) });
-  const inUseKey = Array.isArray(keys) ? keys.find((k) => k.in_use) : undefined;
-  const keyProblem: Exclude<KeyStatus, "ok"> | null =
-    keys === "failed" ? "unknown" : inUseKey && inUseKey.status !== "ok" ? inUseKey.status : null;
+  const keyProblem = keyCard(keys, convertModel?.provider, keysEditable);
   // 偽の LLM はキーを使わないので、案内しない
   const usingFake = convertModel?.provider === "fake";
   const hideKeyCard = usingFake;
@@ -2344,12 +2332,23 @@ export default function App() {
         <div role="alert" className="error-card key-card">
           <WarningIcon />
           <div className="error-body">
-            <p className="error-title">{KEY_PROBLEMS[keyProblem].title}</p>
-            <p className="error-message">{KEY_PROBLEMS[keyProblem].message}</p>
-            <p className="error-hint">{KEY_PROBLEMS[keyProblem].hint}</p>
-            <button type="button" className="button secondary small" onClick={() => checkKey(true)}>
-              再確認
-            </button>
+            <p className="error-title">{keyProblem.title}</p>
+            <p className="error-message">{keyProblem.message}</p>
+            <p className="error-hint">{keyProblem.hint}</p>
+            <div className="key-card-buttons">
+              {keysEditable && keyProblem.status !== "unknown" && (
+                <button
+                  type="button"
+                  className="button primary small"
+                  onClick={() => openKeySettings(keyProblem.provider ?? "anthropic")}
+                >
+                  キーを登録
+                </button>
+              )}
+              <button type="button" className="button secondary small" onClick={() => checkKey(true)}>
+                再確認
+              </button>
+            </div>
           </div>
         </div>
       )}

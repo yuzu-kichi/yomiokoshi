@@ -758,6 +758,17 @@ def update_job(job_id: str, **fields) -> None:
         conn.execute(f"UPDATE jobs SET {columns} WHERE id = ?", (*fields.values(), job_id))
 
 
+def advance_job(job_id: str, **fields) -> None:
+    """仕事を進めたときの書き込み。取り消されていれば（canceling）何も変えない。
+
+    確かめるのと書き込むのを 1 回で行う。分けると、その間に届いた取り消しを上書きしてしまう。
+    """
+    fields["updated_at"] = now()
+    columns = ", ".join(f"{k} = ?" for k in fields)
+    with connect() as conn:
+        conn.execute(f"UPDATE jobs SET {columns} WHERE id = ? AND status != 'canceling'", (*fields.values(), job_id))
+
+
 def _job(row) -> dict:
     job = dict(row)
     job["options"] = json.loads(job["options"]) if job["options"] else {}
