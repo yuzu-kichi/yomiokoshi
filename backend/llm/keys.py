@@ -17,9 +17,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
-PREFIXES = {"anthropic": "sk-ant-", "openai": "sk-", "gemini": "AIza"}
+# キーの頭の文字（表示用）。提供元が形を変えることがあるので、これに合わなくても弾かない。
+# Google は新しいキーが AQ.、以前のキーが AIza
+PREFIXES = {"anthropic": ("sk-ant-",), "openai": ("sk-",), "gemini": ("AQ.", "AIza")}
 LOCAL_BINDS = {"", "127.0.0.1", "localhost", "::1", "[::1]"}
-_FORM = re.compile(r"[A-Za-z0-9_\-]{20,400}")
+# 空白や日本語など、貼り間違いと分かるものと、.env の行を壊す文字だけを弾く
+_FORM = re.compile(r"[A-Za-z0-9_.\-+/=:~]{8,1000}")
 _lock = threading.Lock()
 
 
@@ -39,18 +42,18 @@ def hint(provider: str) -> str | None:
     key = os.environ.get(KEY_VARS[provider], "")
     if not key:
         return None
-    prefix = PREFIXES[provider] if key.startswith(PREFIXES[provider]) else ""
+    prefix = next((p for p in PREFIXES[provider] if key.startswith(p)), "")
     return f"{prefix}…{key[-4:]}"
 
 
 def check_form(provider: str, key: str) -> str:
-    """キーの形を確かめて、前後の空白を除いたものを返す。おかしければ ValueError（文は画面にそのまま出す）"""
+    """前後の空白を除いたキーを返す。明らかな貼り間違いなら ValueError（文は画面にそのまま出す）。
+
+    頭の文字は見ない。使えるかどうかは、提供元に問い合わせて決める（save の check）。
+    """
     key = key.strip()
-    prefix = PREFIXES[provider]
     if provider == "openai" and key.startswith("sk-ant-"):
         raise ValueError("これは Anthropic のキーです。OpenAI のキーを入れてください。")
-    if not key.startswith(prefix):
-        raise ValueError(f"{prefix} で始まっていません。キーをもう一度貼り付けてください。")
     if not _FORM.fullmatch(key):
         raise ValueError("キーに使えない文字が入っているか、長さがおかしいです。キーをもう一度貼り付けてください。")
     return key

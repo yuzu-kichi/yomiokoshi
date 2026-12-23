@@ -267,6 +267,17 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(r.status_code, 400)
         self.assertEqual(self.put_key("other", "x").status_code, 404)
 
+    def test_save_key_any_prefix(self):
+        self._keep_env("GEMINI_API_KEY")
+        # 知らない形のキーも、提供元に通れば保存する（頭の文字は表示しない）
+        for prefix, shown in [("AQ.", "AQ."), ("AIza", "AIza"), ("new_", "")]:
+            with self.subTest(prefix=prefix):
+                key = prefix + "x" * 20 + "." + "y" * 20 + "AbCd"
+                r = self.put_key("gemini", key)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual({k["provider"]: k for k in r.json()}["gemini"]["hint"], f"{shown}…AbCd")
+                self.assertIn(f"GEMINI_API_KEY={key}", self.ENV_FILE.read_text(encoding="utf-8").splitlines())
+
     def test_save_key_refused_from_elsewhere(self):
         self._keep_env("ANTHROPIC_API_KEY")
         key = "sk-ant-" + "x" * 40 + "AbCd"

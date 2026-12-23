@@ -381,8 +381,14 @@ const KEY_PROBLEMS: Record<Exclude<KeyStatus, "ok">, { title: string; message: s
     hint: "つながってから「再確認」を押してください。",
   },
 };
-// API キーの頭の文字（入力欄の見本に出す）
-const KEY_PREFIXES: Record<string, string> = { anthropic: "sk-ant-", openai: "sk-", gemini: "AIza" };
+// API キーの頭の文字。先頭のものを入力欄の見本に出す。合わないときは注意を出すだけで、保存はできる
+const KEY_PREFIXES: Record<string, string[]> = { anthropic: ["sk-ant-"], openai: ["sk-"], gemini: ["AQ.", "AIza"] };
+/** 入力中のキーの頭の文字が、いつもの形と違うか（打ち始めは見ない） */
+function unusualKey(provider: string, value: string): boolean {
+  const key = value.trim();
+  const prefixes = KEY_PREFIXES[provider] ?? [];
+  return key.length >= 8 && prefixes.length > 0 && !prefixes.some((p) => key.startsWith(p));
+}
 
 const KEY_LABELS: Record<KeyStatus, string> = {
   ok: "有効",
@@ -2246,7 +2252,7 @@ export default function App() {
                                 autoComplete="off"
                                 spellCheck={false}
                                 autoFocus
-                                placeholder={`${KEY_PREFIXES[k.provider] ?? ""}…`}
+                                placeholder={`${KEY_PREFIXES[k.provider]?.[0] ?? ""}…`}
                                 value={keyEdit.value}
                                 aria-describedby={keyEdit.error ? `key-error-${k.provider}` : undefined}
                                 onChange={(e) => setKeyEdit({ ...keyEdit, value: e.target.value, error: null })}
@@ -2274,6 +2280,11 @@ export default function App() {
                                 やめる
                               </button>
                             </div>
+                            <p role="status" className="settings-hint">
+                              {!keyEdit.error && unusualKey(k.provider, keyEdit.value)
+                                ? `通常は ${KEY_PREFIXES[k.provider][0]} で始まるキー（このまま保存可）`
+                                : ""}
+                            </p>
                             {keyEdit.error && (
                               <p id={`key-error-${k.provider}`} role="alert" className="key-error">
                                 {keyEdit.error}

@@ -67,12 +67,13 @@ key_works() {
 # 何も入れずに Enter なら、いまのキーのまま（なければ、キーなし）。
 # OpenAI のキーは GPT、Google のキーは Gemini を使うときだけ要る。尋ねたことは空の値で残し、準備のたびには聞かない
 ask_key() {
-  local provider=$1 var label console prefix hint key
+  local provider=$1 var label console prefix old_prefix hint key head
   case "$provider" in
     anthropic) var=ANTHROPIC_API_KEY label=Anthropic console=https://console.anthropic.com/ prefix=sk-ant- hint="Claude Console" ;;
     openai) var=OPENAI_API_KEY label=OpenAI console=https://platform.openai.com/api-keys prefix=sk- hint="OpenAI の管理画面" ;;
-    gemini) var=GEMINI_API_KEY label=Google console=https://aistudio.google.com/apikey prefix=AIza hint="Google AI Studio" ;;
+    gemini) var=GEMINI_API_KEY label=Google console=https://aistudio.google.com/apikey prefix=AQ. old_prefix=AIza hint="Google AI Studio" ;;
   esac
+  old_prefix=${old_prefix:-$prefix}  # 以前の形（Google の AIza）には注意を出さない
   say ""
   if [ "$provider" = openai ]; then
     say "GPT（OpenAI のモデル）も使うときは、OpenAI の API キーを貼り付けて、Enter を押してください。"
@@ -83,7 +84,7 @@ ask_key() {
   else
     say "Anthropic の API キーを貼り付けて、Enter を押してください。"
   fi
-  say "キーは ${console} で作れます。${prefix} で始まる文字です。"
+  say "キーは ${console} で作れます。通常は ${prefix} で始まる文字です。"
   if [ -n "$(get_env "$var")" ]; then
     say "いまのキーのままにするときは、何も入れずに Enter を押してください。"
   elif [ "$provider" = anthropic ]; then
@@ -112,16 +113,21 @@ ask_key() {
     fi
     case "$provider:$key" in
       openai:sk-ant-*) say "これは Anthropic のキーです。OpenAI のキーを貼り付けてください。" ;;
-      *:"$prefix"*)
+      *:*[!A-Za-z0-9_.+/=:~-]*) say "キーに使えない文字が入っています。もう一度貼り付けてください。" ;;
+      *)
+        # 頭の文字は提供元が変えることがあるので、違っていても注意だけにして、使えるかどうかは問い合わせて決める
+        case "$key" in
+          "$prefix"*|"$old_prefix"*) head=${key:0:${#prefix}+6} ;;
+          *) head=""; say "注意：通常は ${prefix} で始まりますが、このまま確かめます。" ;;
+        esac
         # 貼れたか・別のキーでないかを確かめられるように、頭と終わりの 4 文字と長さだけ見せる
-        say "受け取りました：${key:0:${#prefix}+6}…${key: -4}（${#key} 文字）"
+        say "受け取りました：${head}…${key: -4}（${#key} 文字）"
         case "$(key_works "$provider" "$key")" in
           200) say "このキーは使えます。" ;;
           400|401|403) say "このキーは通りませんでした（正しくないか、${hint}で消されています）。もう一度貼り付けてください。"; continue ;;
           *) say "いまはキーを確かめられませんでした（インターネットにつながっていないかもしれません）。このまま保存します。" ;;
         esac
         set_env "$var" "$key"; say "キーを保存しました（${ENV_FILE}）。"; trap - INT TERM; return ;;
-      *) say "${prefix} で始まっていません。もう一度貼り付けてください。" ;;
     esac
   done
 }
