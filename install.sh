@@ -35,6 +35,9 @@ CONTAINER_PAGE=https://github.com/apple/container/releases
 
 say() { printf '%s\n' "$*"; }
 die() { printf '\nエラー：%s\n' "$*" >&2; exit 1; }
+# Mac でダブルクリックすると、ターミナルのウインドウが開いたまま残る。閉じてよいときが分かるように知らせる
+keep_open() { [ "$(uname -s)" != Darwin ] || say "終わるまで、このウインドウを閉じないでください。"; }
+may_close() { [ "$(uname -s)" != Darwin ] || { say ""; say "終わりました。このウインドウは閉じてかまいません。"; }; }
 open_url() { if command -v open >/dev/null; then open "$1"; elif command -v xdg-open >/dev/null; then xdg-open "$1" >/dev/null 2>&1; fi; }
 
 # --- .env の読み書き（キーは画面にもコマンドの引数にも出さない） ---
@@ -291,6 +294,7 @@ build() {
   say "このパソコンの中に、よみおこし専用の小さな Linux の環境（コンテナ）を作り、"
   say "次のものをインターネットからダウンロードして入れます。合わせて約 600 MB です。"
   say "初回は 2〜10 分ほどかかります（ネットの速さで変わります）。組み立てたあとの大きさは約 700 MB です。"
+  keep_open
   set -- build --progress plain -t "$IMAGE"
   if [ "$ENGINE" = container ]; then set -- "$@" -m 4G; fi
   for v in ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; do set -- "$@" --build-arg "$v"; done
@@ -408,6 +412,7 @@ our_images() {
 uninstall() {
   local engines="" e img started="" answer=""
   say "よみおこしを、このパソコンから取り除きます。"
+  keep_open
   # 使ったことのあるしくみを、両方とも片づける（YOMIOKOSHI_ENGINE を決めていれば、そちらだけ）
   for e in ${YOMIOKOSHI_ENGINE:-container docker}; do
     case "$e" in
@@ -485,7 +490,7 @@ while [ $# -gt 0 ]; do
 done
 case "$HOME_DIR" in /*) ;; *) die "YOMIOKOSHI_HOME は / で始まる場所を指定してください：${HOME_DIR}" ;; esac
 # 取り除くときは、保存場所を作り直さない
-if [ "$MODE" = --uninstall ]; then [ -z "$PORT" ] || usage; uninstall; exit 0; fi
+if [ "$MODE" = --uninstall ]; then [ -z "$PORT" ] || usage; uninstall; may_close; exit 0; fi
 (umask 077; mkdir -p "$HOME_DIR") && : > "$LOG" || die "保存場所を作れませんでした：${HOME_DIR}"
 IMAGE=$NAME:$(version) || die "よみおこしのファイルを読めませんでした。"
 if [ -n "$PORT" ]; then
@@ -526,9 +531,10 @@ case "$MODE" in
   "") setup ;;
   --start)
     start_engine
-    if is_built; then say "よみおこしを起動しています。"; launch; else setup; fi ;;
+    if is_built; then say "よみおこしを起動しています。"; keep_open; launch; else setup; fi ;;
   --stop) stop ;;
   --key)
     ask_key anthropic; ask_key openai; ask_key gemini; start_engine
     if is_built; then launch; else setup; fi ;;
 esac
+may_close
